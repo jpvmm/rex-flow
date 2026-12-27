@@ -1,0 +1,6 @@
+---
+name: rex-status
+description: Check tasks and handoffs in Rex when the user invokes rex-status.
+---
+
+Read the installed `rex-orchestrator` skill (Codex: `~/.agents/skills/rex-orchestrator/SKILL.md`, Claude Code: `~/.claude/skills/rex-orchestrator/SKILL.md`) and apply its **status** workflow to the user's request.
