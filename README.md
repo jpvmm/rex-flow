@@ -51,6 +51,26 @@ Both CLIs can ask whether you trust a new repository before a session starts. Th
 
 Ask the coordinator in the language you use every day. The coordinator runs the commands and keeps project notes in English.
 
+### Choosing a worker
+
+> Fix the remaining login redirect bug. Then add a keyboard shortcut to the dashboard.
+
+Before assigning each task, the coordinator checks the project's workers, including their goals, changed files, progress and available context. It can continue an active login task, reuse an earlier authentication investigation or start fresh for unrelated dashboard work. You can request a fresh conversation at any time. Ask “Why did you choose this worker?” to see the decision.
+
+| Situation | What happens |
+| --- | --- |
+| Same task | The coordinator checks the original tab. After it closes, it can resume the conversation in the existing checkout or start fresh with the task notes. |
+| Related new task | The coordinator selects a finished worker from the same provider. The new worker forks its conversation when identifiable and receives a copy of its handoff. If no conversation ID is available, only the handoff and changed paths carry over. |
+| Independent work | A fresh worker starts with the project memory and its own brief. Reviewers and council members always start independently. |
+
+New tasks keep separate tabs, branches and worktrees. A finished worker can share knowledge before a merge. A task that needs the actual code waits for integration through `after`. The launcher checks the worker's handoff against its commit and excludes pending transfers, incomplete work and unresolved reviews.
+
+A fork can inherit private conversation context within the same provider. The launcher uses a dedicated Claude session ID or looks up a unique Codex CLI thread ID for the exact worker checkout, launch time and brief prefix in the local index. It never selects the latest chat. Missing or incompatible indexes fall back to notes. If the provider has deleted a session, the coordinator can retry with `resume ID --fresh` once the failed tab closes.
+
+For inspection, `rex-flow agents --json` lists managed workers. In `status --json`, each task's decision reflects the latest worker attempt. Earlier decisions remain in the attempt history. In a plan, `reuse_from` accepts a task ID or `null` for fresh context. Include a brief `reason`. Direct CLI calls that omit the choice use a unique same-provider match on a named file or a direct dependency, otherwise they start fresh.
+
+When dependencies are still pending, an automatic choice is shown as `decided when ready`. If a saved choice becomes unavailable, `run` starts the other ready tasks, names the ones left queued and returns a nonzero exit code. The coordinator can revise just the affected task with `run --task ID --fresh` or `run --task ID --reuse-from SOURCE`.
+
 ### Project memory
 
 > Remember that we use Postgres for transactional writes. Add a load test to the backlog.
@@ -86,13 +106,15 @@ If a previous tab is open, the request stays pending until that tab closes and t
 ## How work moves
 
 1. The [coordinator](rex-orchestrator/SKILL.md) turns the goal into tasks. Each worker starts from the current committed HEAD on a unique `rex/<id>` branch. A new plan launches only its own ready tasks.
-2. Workers record verification in a handoff. Closing a tab does not mark a task complete. Resume starts a fresh conversation from the existing worktree and notes.
+2. Workers record verification in a handoff. Closing a tab does not mark a task complete. Resume keeps the task's worktree and notes.
 3. A reviewer checks a separate detached checkout. Local merge requires an explicit request, a clean target and worktrees, matching commit IDs in the handoff and approval, and a successful conflict check. Rerun integration tests after merging.
 4. Tasks with dependencies wait until their prerequisites are merged. Ask the coordinator to launch the next wave. It never pushes or publishes changes as part of integration.
 
 The optional skills are `rex-auto`, `rex-spawn`, `rex-parallel`, `rex-status`, `rex-resume`, `rex-review` and `rex-merge`. For troubleshooting, run `~/.local/bin/rex-flow doctor` inside a Rex project terminal. Use `status --offline` if the Rex socket is unavailable. Inspect existing tabs before retrying a launch with an uncertain result.
 
-If a Codex task exits with an error, its tab shows the message until you press Return. The coordinator can also see the exit code in task or council status. Ask it to retry the same role after closing the failed tab. Codex receives report paths in the brief and may ask for permission to write notes outside the checkout when using provider defaults.
+If Rex times out opening a tab, the coordinator must check for an unrecorded tab before retrying with `--checked`. A checked retry preserves a known resume ID or retries the original fork if its source still matches. Use `--fresh` to continue from notes instead.
+
+If a Codex task exits with an error, its tab shows the message until you press Return. The coordinator can also see the exit code in task or council status. After an ordinary worker crash, the coordinator can resume an identifiable conversation. A nonzero exit on a fork or resume falls back to notes on the next attempt to avoid repeatedly reopening a failing session. Codex receives report paths in the brief and may ask for permission to write notes outside the checkout when using provider defaults.
 
 ## Local data and tests
 

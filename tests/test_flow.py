@@ -4,11 +4,13 @@ import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "rex-orchestrator/scripts"))
 import flow
@@ -25,6 +27,7 @@ class FlowTest(unittest.TestCase):
         os.chdir(self.repo)
         self.stack.enter_context(patch.dict(os.environ, {
             "REX_BLOCK": "original-pane", "XDG_DATA_HOME": str(self.base / "local data"),
+            "CODEX_HOME": str(self.base / "codex"),
             "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
         }))
         self.stack.enter_context(patch.object(Path, "home", return_value=self.base / "user"))
@@ -32,7 +35,7 @@ class FlowTest(unittest.TestCase):
         self.stack.enter_context(patch.object(flow.shutil, "which", side_effect=lambda exe: "/bin/" + exe))
         self.tabs = {}
         self.commands = {}
-        self.fail = False
+        self.fail_launch = False
         flow.git(".", "init", "-b", "main")
         flow.git(".", "config", "user.name", "Test")
         flow.git(".", "config", "user.email", "test@example.invalid")
@@ -47,7 +50,7 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(args[:4], ("window", "new", "-s", "original-pane"))
         self.assertIn("--focus=false", args)
         self.assertTrue(Path(args[args.index("-c") + 1]).is_dir())
-        if self.fail:
+        if self.fail_launch:
             raise flow.Error("timeout")
         key = f"pane-{len(self.tabs)}"
         command = args[args.index("--") + 1:]
@@ -81,6 +84,371 @@ class FlowTest(unittest.TestCase):
         review = Path(flow.Project().task(name)["review"]["file"])
         review.write_text(f"APPROVED {sha}\nVerified tests.")
         return sha
+
+    def index_codex(self, name, **fields):
+        folder = Path(os.environ["CODEX_HOME"])
+        folder.mkdir(exist_ok=True)
+        run = flow.worker_context.last_worker(flow.Project().task(name))
+        row = dict(id=str(uuid4()), cwd=run["cwd"], source="cli", archived=0, created_at=run["started"],
+                   first_user_message=self.tabs[run["block"]][-1])
+        row.update(fields)
+        db = sqlite3.connect(folder / "state_5.sqlite")
+        try:
+            db.execute("CREATE TABLE IF NOT EXISTS threads(id, cwd, source, archived, created_at, first_user_message)")
+            db.execute("INSERT INTO threads VALUES (?,?,?,?,?,?)", tuple(row.values()))
+            db.commit()
+        finally:
+            db.close()
+        return row["id"]
+
+    def test_inventory_excludes_reviewers_and_rejects_unfinished_or_wrong_provider(self):
+        self.assertEqual(json.loads(self.cli("agents", "--json"))["agents"], [])
+        self.assertFalse(flow.Project().home.exists())
+        self.cli("spawn", "login", "claude", "Fix login")
+        rows = json.loads(self.cli("agents", "--json"))["agents"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["block"], "pane-0")
+        self.assertEqual(rows[0]["agent"], "claude")
+        self.assertFalse(rows[0]["available"])
+        with self.assertRaisesRegex(ValueError, "unavailable"):
+            self.cli("spawn", "next", "claude", "More", "--reuse-from", "login")
+        sha = self.finish("login", "redirect.py", "change")
+        review = Path(flow.Project().task("login")["review"]["file"])
+        review.write_text(f"CHANGES {sha}\nRecheck the redirect.")
+        self.assertFalse(json.loads(self.cli("agents", "--json"))["agents"][0]["available"])
+        review.write_text(f"APPROVED {sha}\nChecked again.")
+        self.cli("merge", "login")
+        with self.assertRaisesRegex(flow.Error, "same provider"):
+            self.cli("spawn", "next", "codex", "More", "--reuse-from", "login")
+        for source in ("unknown", "../other", "--last"):
+            with self.assertRaises(flow.Error):
+                self.cli("spawn", "next", "claude", "More", "--reuse-from=" + source)
+        self.assertNotIn("next", flow.Project().tasks)
+        self.assertEqual(len(self.tabs), 2)
+
+    def test_unmerged_worker_shares_context_without_importing_its_code(self):
+        self.cli("spawn", "auth", "codex", "Investigate callbacks")
+        sha = self.finish("auth", "callback.py", "source code")
+        self.cli("spawn", "docs", "codex", "Explain the login flow", "--reuse-from", "auth")
+        project = flow.Project()
+        doc = project.task("docs")
+        self.assertFalse((project.work(doc) / "callback.py").exists())
+        summary = (project.notes(doc) / "continuity.md").read_text()
+        self.assertIn("Unmerged work.", summary)
+        self.assertIn(sha, summary)
+        self.assertNotIn("source code", summary)
+        self.assertEqual(project.task("auth")["state"], "reviewing")
+        self.cli("spawn", "other", "codex", "Inspect callback.py")
+        self.assertEqual(flow.Project().task("other")["decision"]["mode"], "fresh")
+        (project.home / "auth/code/callback.py").write_text("in progress")
+        self.assertFalse(json.loads(self.cli("agents", "--json"))["agents"][0]["available"])
+
+    def test_claude_fork_uses_managed_identity_and_distinct_checkout(self):
+        self.cli("spawn", "auth", "claude", "Trace callback state")
+        original = self.tabs["pane-0"]
+        session = original[original.index("--session-id") + 1]
+        self.finish("auth", "callback.py", "validated")
+        self.cli("merge", "auth")
+        row = json.loads(self.cli("agents", "--offline", "--json"))["agents"][0]
+        self.assertEqual((row["pane"], row["context"], row["files"]), ("unknown", "fork", ["callback.py"]))
+        self.assertNotIn(session, str(row))
+        reason = "The same callback state drives retries."
+        self.cli("spawn", "retry", "claude", "Handle retries", "--reuse-from", "auth", "--reason", reason)
+        cmd = self.tabs["pane-2"]
+        self.assertIn("--fork-session", cmd)
+        self.assertEqual(cmd[cmd.index("--resume") + 1], session)
+        self.assertNotEqual(cmd[cmd.index("--session-id") + 1], session)
+        self.assertEqual(original, self.tabs["pane-0"])
+        project = flow.Project()
+        task = project.task("retry")
+        self.assertEqual(task["decision"], dict(mode="fork", reason=reason, source="auth"))
+        self.assertEqual(flow.git(project.work(task), "branch", "--show-current"), "rex/retry")
+        self.assertEqual(flow.git(project.work(project.task("auth")), "branch", "--show-current"), "rex/auth")
+        summary = project.notes(task) / "continuity.md"
+        self.assertIn(str(summary), cmd[-1])
+        self.assertIn("Passed checks.", summary.read_text())
+        self.assertNotIn("APPROVED", summary.read_text())
+        self.finish("retry", "retry.py", "change")
+        self.assertNotIn("continuity.md", self.tabs["pane-3"][-1])
+        self.assertNotIn("--resume", self.tabs["pane-3"])
+        self.assertNotIn("fork", self.tabs["pane-3"])
+
+    def test_codex_fork_is_scoped_and_fresh_choice_overrides_file_match(self):
+        pref = Path.home() / ".config/rex/flow-permissions"
+        pref.parent.mkdir(parents=True)
+        pref.write_text("bypass")
+        self.cli("spawn", "parser", "codex", "Implement parsing")
+        self.index_codex("parser", cwd=str(self.repo))
+        self.index_codex("parser", archived=1)
+        self.index_codex("parser", created_at=0)
+        self.index_codex("parser", first_user_message="unrelated chat")
+        self.index_codex("parser", source="subagent")
+        session = self.index_codex("parser")
+        self.finish("parser", "parse.py", "parser")
+        self.cli("merge", "parser")
+        self.cli("spawn", "csv", "codex", "Update parse.py for CSV")
+        cmd = self.tabs["pane-2"]
+        new_work = flow.Project().home / "csv/code"
+        self.assertEqual(cmd[1:5], ("fork", "--cd", str(new_work), session))
+        self.assertIn("--dangerously-bypass-approvals-and-sandbox", cmd)
+        self.assertNotIn("--last", cmd)
+        self.cli("spawn", "lint", "codex", "Lint parse.py", "--fresh", "--reason", "Independent check.")
+        self.assertNotIn("fork", self.tabs["pane-3"])
+        self.assertEqual(flow.Project().task("lint")["decision"]["mode"], "fresh")
+        self.assertFalse((new_work.parent.parent / "lint/notes/continuity.md").exists())
+
+    def test_ambiguous_threads_use_only_handoff_and_changed_evidence_is_rejected(self):
+        self.cli("spawn", "api", "codex", "Fix errors")
+        self.index_codex("api")
+        self.index_codex("api")
+        self.finish("api", "errors.py", "errors")
+        self.cli("merge", "api")
+        self.cli("spawn", "client", "codex", "Handle error codes", "--reuse-from", "api")
+        self.assertEqual(flow.Project().task("client")["decision"]["mode"], "handoff")
+        self.assertNotIn("fork", self.tabs["pane-2"])
+        self.assertIn("continuity.md", self.tabs["pane-2"][-1])
+        project = flow.Project()
+        report = project.home / "api/notes/handoff.md"
+        report.write_text(report.read_text() + "\nNew content.")
+        with self.assertRaisesRegex(ValueError, "unavailable"):
+            self.cli("spawn", "bad", "codex", "Follow up", "--reuse-from", "api")
+        self.assertNotIn("bad", flow.Project().tasks)
+        self.cli("spawn", "other", "codex", "Change errors.py")
+        self.assertEqual(flow.Project().task("other")["decision"]["mode"], "fresh")
+
+    def test_parallel_decisions_reevaluated_when_ready(self):
+        plan = self.base / "contexts.json"
+        plan.write_text(json.dumps({"tasks": [
+            dict(id="api", agent="codex", goal="Build endpoint", reuse_from=None, reason="New area."),
+            dict(id="integration", agent="codex", goal="Exercise response", after=["api"],
+                 reuse_from="api", reason="Preserve endpoint knowledge."),
+            dict(id="isolated", agent="codex", goal="Check contract", after=["api"], reuse_from="api")
+        ]}))
+        self.cli("parallel", str(plan), "--dry-run")
+        self.assertFalse(flow.Project().home.exists())
+        self.cli("parallel", str(plan))
+        self.assertEqual(len(self.tabs), 1)
+        self.finish("api", "api", "endpoint")
+        self.cli("merge", "api")
+        self.cli("run", "--task", "isolated", "--fresh", "--reason", "Need an independent check.")
+        self.assertEqual(flow.Project().task("integration")["state"], "queued")
+        self.cli("run")
+        tasks = json.loads(self.cli("status", "--json"))["tasks"]
+        self.assertEqual(tasks[1]["decision"], dict(mode="handoff", source="api", reason="Preserve endpoint knowledge."))
+        self.assertEqual(tasks[2]["decision"]["mode"], "fresh")
+        self.assertEqual(len(self.tabs), 4)
+
+    def test_resume_requires_closed_worker_and_supports_fresh_and_provider_switch(self):
+        self.cli("spawn", "fix", "claude", "fix")
+        session = flow.Project().task("fix")["attempts"][0]["session_id"]
+        with self.assertRaisesRegex(flow.Error, "open worker"):
+            self.cli("resume", "fix")
+        self.tabs.clear()
+        self.cli("resume", "fix")
+        cmd = self.tabs["pane-0"]
+        self.assertEqual(cmd[cmd.index("--resume") + 1], session)
+        self.assertNotIn("--fork-session", cmd)
+        self.tabs.clear()
+        self.cli("resume", "fix", "--fresh")
+        self.assertNotIn("--resume", self.tabs["pane-0"])
+        self.assertNotIn(session, self.tabs["pane-0"])
+        self.tabs.clear()
+        self.cli("handoff", "fix")
+        self.assertNotIn(session, self.tabs["pane-0"])
+        self.assertNotIn("resume", self.tabs["pane-0"])
+
+    def test_checked_resume_recovers_known_session_after_repeated_timeouts(self):
+        self.cli("spawn", "fix", "claude", "Fix totals")
+        session = flow.Project().task("fix")["attempts"][0]["session_id"]
+        self.tabs.clear()
+        self.fail_launch = True
+        for extra in ([], ["--checked"]):
+            with self.assertRaisesRegex(flow.Error, "timeout"):
+                self.cli("resume", "fix", *extra)
+        self.fail_launch = False
+        with self.assertRaisesRegex(flow.Error, "unrecorded"):
+            self.cli("resume", "fix")
+        self.cli("resume", "fix", "--checked")
+        cmd = self.tabs["pane-0"]
+        self.assertIn("--resume", cmd)
+        self.assertEqual(cmd[cmd.index("--resume") + 1], session)
+        row = json.loads(self.cli("status", "--json"))["tasks"][0]
+        self.assertEqual(row["decision"], row["attempts"][-1]["decision"])
+        self.assertEqual(row["decision"]["mode"], "resume")
+        self.assertNotIn("continuity.md", cmd[-1])
+
+    def test_checked_retry_never_crosses_a_fresh_request(self):
+        self.cli("spawn", "fix", "claude", "Fix totals")
+        self.tabs.clear()
+        self.fail_launch = True
+        with self.assertRaisesRegex(flow.Error, "timeout"):
+            self.cli("resume", "fix", "--fresh")
+        self.fail_launch = False
+        self.cli("resume", "fix", "--checked")
+        self.assertNotIn("--resume", self.tabs["pane-0"])
+        self.assertEqual(flow.Project().task("fix")["decision"]["mode"], "handoff")
+
+    def test_checked_retry_repeats_fork_from_original_worker(self):
+        self.cli("spawn", "api", "claude", "Build endpoint")
+        parent = flow.Project().task("api")["attempts"][0]["session_id"]
+        self.finish("api", "api.py", "endpoint")
+        self.cli("merge", "api")
+        self.fail_launch = True
+        with self.assertRaisesRegex(flow.Error, "timeout"):
+            self.cli("spawn", "retry", "claude", "Test retries", "--reuse-from", "api", "--reason", "Shared protocol.")
+        failed = flow.Project().task("retry")["attempts"][0]
+        self.fail_launch = False
+        self.cli("resume", "retry", "--checked")
+        cmd = self.tabs["pane-2"]
+        self.assertIn("--fork-session", cmd)
+        self.assertEqual(cmd[cmd.index("--resume") + 1], parent)
+        self.assertNotIn(failed["session_id"], cmd)
+        self.assertIn("continuity.md", cmd[-1])
+        task = flow.Project().task("retry")
+        self.assertEqual(task["decision"], dict(mode="fork", source="api", reason="Shared protocol."))
+        self.assertEqual(task["decision"], task["attempts"][-1]["decision"])
+
+    def test_codex_crash_resumes_unique_thread_and_failed_resume_uses_notes(self):
+        self.cli("spawn", "api", "codex", "Fix protocol")
+        session = self.index_codex("api")
+        Path(flow.Project().task("api")["attempts"][-1]["exit_file"]).write_text("1\n")
+        self.tabs.clear()
+        self.cli("resume", "api")
+        self.assertEqual(self.tabs["pane-0"][1], "resume")
+        self.assertEqual(self.tabs["pane-0"][4], session)
+        Path(flow.Project().task("api")["attempts"][-1]["exit_file"]).write_text("1\n")
+        self.tabs.clear()
+        self.cli("resume", "api")
+        self.assertNotIn("resume", self.tabs["pane-0"])
+        self.assertNotIn(session, self.tabs["pane-0"])
+        task = flow.Project().task("api")
+        self.assertEqual(task["decision"]["mode"], "handoff")
+        self.assertIn("failed", task["decision"]["reason"])
+
+    def test_checked_fork_does_not_follow_a_replaced_parent_thread(self):
+        self.cli("spawn", "api", "codex", "Build endpoint")
+        original = self.index_codex("api")
+        self.finish("api", "api.py", "endpoint")
+        self.cli("merge", "api")
+        self.fail_launch = True
+        with self.assertRaisesRegex(flow.Error, "timeout"):
+            self.cli("spawn", "next", "codex", "Check response", "--reuse-from", "api")
+        self.fail_launch = False
+        db = sqlite3.connect(Path(os.environ["CODEX_HOME"]) / "state_5.sqlite")
+        try:
+            db.execute("UPDATE threads SET archived = 1 WHERE id = ?", (original,))
+            db.commit()
+        finally:
+            db.close()
+        replacement = self.index_codex("api")
+        self.cli("resume", "next", "--checked")
+        cmd = self.tabs["pane-2"]
+        self.assertNotIn("fork", cmd)
+        self.assertNotIn(original, cmd)
+        self.assertNotIn(replacement, cmd)
+        self.assertIn("continuity.md", cmd[-1])
+        task = flow.Project().task("next")
+        self.assertEqual(task["decision"]["mode"], "handoff")
+        self.assertEqual(task["attempts"][0]["decision"]["mode"], "fork")
+
+    def test_checked_codex_resume_uses_recorded_id_unless_fresh(self):
+        self.cli("spawn", "api", "codex", "Check protocol")
+        session = self.index_codex("api")
+        self.tabs.clear()
+        self.fail_launch = True
+        with self.assertRaisesRegex(flow.Error, "timeout"):
+            self.cli("resume", "api")
+        self.fail_launch = False
+        self.cli("resume", "api", "--checked")
+        self.assertEqual(self.tabs["pane-0"][4], session)
+        self.tabs.clear()
+        self.fail_launch = True
+        with self.assertRaisesRegex(flow.Error, "timeout"):
+            self.cli("resume", "api")
+        self.fail_launch = False
+        self.cli("resume", "api", "--checked", "--fresh")
+        self.assertNotIn("resume", self.tabs["pane-0"])
+        self.assertNotIn(session, self.tabs["pane-0"])
+
+    def queue_with_stale_choice(self):
+        plan = self.base / "queue.json"
+        plan.write_text(json.dumps({"tasks": [
+            dict(id="api", agent="codex", goal="Build endpoint"),
+            dict(id="integration", agent="codex", goal="Test response", after=["api"], reuse_from="api"),
+            dict(id="docs", agent="codex", goal="Explain response", after=["api"], reuse_from=None)
+        ]}))
+        self.cli("parallel", str(plan))
+        self.tabs.clear()
+        self.cli("handoff", "api", "--to", "claude")
+        self.finish("api", "api.py", "endpoint")
+        self.cli("merge", "api")
+
+    def test_stale_choice_leaves_only_affected_task_queued(self):
+        self.queue_with_stale_choice()
+        with patch.object(sys, "argv", ["rex-flow", "run"]), contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(flow.main(), 1)
+        self.assertIn("integration", stderr.getvalue())
+        self.assertIn("queued", stderr.getvalue())
+        project = flow.Project()
+        self.assertEqual(project.task("docs")["state"], "dispatched")
+        self.assertEqual(project.task("integration")["state"], "queued")
+        self.assertFalse((project.home / "integration").exists())
+        self.cli("run", "--task", "integration", "--fresh")
+        self.assertEqual(len(flow.Project().task("docs")["attempts"]), 1)
+        self.assertEqual(flow.Project().task("integration")["state"], "dispatched")
+
+    def test_skipped_task_is_reported_even_if_a_later_launch_times_out(self):
+        self.queue_with_stale_choice()
+        self.fail_launch = True
+        with patch.object(sys, "argv", ["rex-flow", "run"]), contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(flow.main(), 1)
+        self.assertIn("integration is still queued", stderr.getvalue())
+        self.assertIn("timeout", stderr.getvalue())
+        project = flow.Project()
+        self.assertEqual(project.task("integration")["state"], "queued")
+        self.assertFalse((project.home / "integration").exists())
+        self.assertEqual(project.task("docs")["state"], "launch-uncertain")
+        self.assertEqual(len(project.task("docs")["attempts"]), 1)
+
+    def test_preview_defers_implicit_context_but_preserves_explicit_choices(self):
+        plan = self.base / "preview.json"
+        plan.write_text(json.dumps({"tasks": [
+            dict(id="api", agent="claude", goal="Build endpoint"),
+            dict(id="auto", agent="claude", goal="Exercise response", after=["api"]),
+            dict(id="clean", agent="claude", goal="Independent checks", after=["api"], reuse_from=None),
+            dict(id="reuse", agent="claude", goal="Check errors", after=["api"], reuse_from="api")
+        ]}))
+        for flags in (["--dry-run"], []):
+            preview = self.cli("parallel", str(plan), *flags)
+            self.assertIn("auto · claude · context decided when ready", preview)
+            self.assertIn("clean · claude · context fresh", preview)
+            self.assertIn("reuse · claude · context pending api", preview)
+        self.finish("api", "api.py", "endpoint")
+        self.cli("merge", "api")
+        self.cli("run")
+        self.assertEqual(flow.Project().task("auto")["decision"]["mode"], "fork")
+        self.assertEqual(flow.Project().task("clean")["decision"]["mode"], "fresh")
+
+    def test_repeated_codex_resume_keeps_original_id_and_can_seed_a_fork(self):
+        self.cli("spawn", "api", "codex", "Handle an edge case")
+        session = self.index_codex("api")
+        original = self.tabs["pane-0"][-1]
+        for instant in (2000000000, 2000000010):
+            self.tabs.clear()
+            with patch.object(flow.time, "time", return_value=instant):
+                self.cli("resume", "api")
+            self.assertEqual(self.tabs["pane-0"][1], "resume")
+            self.assertEqual(self.tabs["pane-0"][4], session)
+        self.finish("api", "api", "edge case")
+        self.cli("merge", "api")
+        self.cli("spawn", "retry", "codex", "Handle retry", "--reuse-from", "api")
+        self.assertEqual(self.tabs["pane-2"][4], session)
+        child = self.index_codex("retry", first_user_message=original)
+        self.tabs.clear()
+        self.cli("resume", "retry")
+        self.assertEqual(self.tabs["pane-0"][4], child)
 
     def test_parallel_review_and_dependencies(self):
         plan = self.base / "plan.json"
@@ -135,7 +503,7 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(flow.head(self.repo), target)
 
     def test_new_dispatch_does_not_launch_unrelated_queued_work(self):
-        with patch.object(flow.shutil, "which", return_value=None):
+        with patch.object(flow.shutil, "which", return_value=None), contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaisesRegex(flow.Error, "still queued"):
                 self.cli("spawn", "pending", "claude", "Waiting for Claude")
         self.assertFalse((flow.Project().home / "pending/code").exists())
@@ -227,10 +595,10 @@ class FlowTest(unittest.TestCase):
         self.cli("resume", "login")
         tabs.extend(self.tabs.values())
         self.assertEqual(len(tabs), 9)
-        for provider, flag, delimiter, prompt in tabs:
-            self.assertEqual(flag, flags[provider])
-            self.assertEqual(delimiter, "--")
-            self.assertTrue(prompt)
+        for argv in tabs:
+            self.assertEqual(argv.count(flags[argv[0]]), 1)
+            self.assertEqual(argv[-2], "--")
+            self.assertTrue(argv[-1])
 
     @unittest.skipUnless(Path("/bin/zsh").exists(), "Rex on macOS runs zsh")
     def test_codex_tab_passes_literal_brief_and_waits_only_on_failure(self):
@@ -275,10 +643,10 @@ class FlowTest(unittest.TestCase):
         self.assertIsNone(json.loads(self.cli("status", "--json"))["tasks"][0]["exit_code"])
 
     def test_uncertain_launch_and_handoff(self):
-        self.fail = True
+        self.fail_launch = True
         with self.assertRaisesRegex(flow.Error, "timeout"):
             self.cli("spawn", "task", "codex", "a goal $(false)")
-        self.fail = False
+        self.fail_launch = False
         self.cli("run")
         self.assertFalse(self.tabs)
         with self.assertRaisesRegex(flow.Error, "unrecorded"):
@@ -316,6 +684,10 @@ class FlowTest(unittest.TestCase):
         output = self.cli("auto", "build login")
         plan = Path(output.split("Plan location: ")[1].strip())
         self.assertIn(str(plan), self.tabs["pane-0"][-1])
+        self.assertIn("agents --json", self.tabs["pane-0"][-1])
+        with patch.object(flow.os, "execv") as launch:
+            self.cli("chat", "claude")
+        self.assertIn("agents --json", launch.call_args.args[1][-1])
         plan.write_text(json.dumps({"tasks": [dict(id="login", agent="claude", goal="login")]}))
         self.cli("parallel", plan.name)
         handoff = flow.Project().home / "login/notes/handoff.md"
@@ -440,10 +812,10 @@ class FlowTest(unittest.TestCase):
     def test_interrupted_transfer_never_flips_back_to_original_provider(self):
         self.cli("spawn", "billing", "claude", "Check totals")
         self.tabs.clear()
-        self.fail = True
+        self.fail_launch = True
         with self.assertRaisesRegex(flow.Error, "timeout"):
             self.cli("handoff", "billing", "--note", "Test rounding.")
-        self.fail = False
+        self.fail_launch = False
         with self.assertRaisesRegex(flow.Error, "unrecorded"):
             self.cli("handoff", "billing", "--to", "codex")
         self.assertFalse(self.tabs)
@@ -518,11 +890,11 @@ class FlowTest(unittest.TestCase):
     def test_council_recovers_uncertain_launch_without_duplicate_tabs(self):
         with self.assertRaises(flow.Error):
             self.cli("council", "start", "../bad", "question")
-        self.fail = True
+        self.fail_launch = True
         with self.assertRaisesRegex(flow.Error, "timeout"):
             self.cli("council", "start", "design", "question")
         self.assertEqual(json.loads(self.cli("status", "--json"))["councils"][0]["uncertain"], ["architect"])
-        self.fail = False
+        self.fail_launch = False
         with self.assertRaisesRegex(flow.Error, "already exists"):
             self.cli("council", "start", "design", "question")
         with self.assertRaisesRegex(flow.Error, "unrecorded"):

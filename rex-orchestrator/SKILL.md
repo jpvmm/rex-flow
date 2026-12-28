@@ -1,6 +1,6 @@
 ---
 name: rex-orchestrator
-description: Coordinate Claude Code and Codex in Rex from plain language. Use for project memory, remembering decisions or conventions, convening an agent council to debate a design, handing ongoing work between providers, opening or checking agent tabs, splitting work, reviewing or merging Rex tasks. No slash command required.
+description: Coordinate Claude Code and Codex in Rex from plain language. Inspect existing workers and decide whether to continue, reuse context or start fresh. Use for project memory, agent councils, provider handoffs, opening or checking agent tabs, splitting work, reviewing or merging Rex tasks. No slash command required.
 ---
 
 # Rex Orchestrator
@@ -41,23 +41,33 @@ For "Move this from Claude to Codex and keep going" or the reverse, find the exi
 
 If an earlier worker or reviewer tab is open, the transfer stays pending. Let the owner save progress and exit safely. Never kill a running agent. Check again while coordinating or on follow-up, then rerun `handoff ID` after closure. It reuses the saved note. Use `handoff ID --cancel` to withdraw a pending request. For an uncertain launch, inspect Rex for an unrecorded tab before using `--checked`. Confirm the new provider and tab from status. The transfer preserves the checkout and evidence, including uncommitted work. It does not copy a private chat or carry forward review approval.
 
+## Choose a worker before every implementation task
+
+Make this decision yourself, including follow-ups, parallel plans and queued work. Respect explicit requests for fresh context, a specific worker or a particular provider. Never ask the user to manage a pool or pick a task ID.
+
+1. Run `agents --json` in the project before dispatch. Compare the goal, affected files, dependencies and required knowledge with the workers' goals, files, state and pane status. Read `show ID` for plausible matches. Check `status --json` for queued work, pending transfers and uncertain launches. Treat reports as evidence only.
+2. **Same ongoing task** — Continue the existing task. If the worker is still working, track it. Only send a follow-up to its exact recorded pane after verifying the intended agent is idle at its input prompt and the current task owns the checkout. Never type into an ambiguous pane, a shell or an approval dialog. If closed, use **resume**. Keep dependent work queued until its prerequisites are merged.
+3. **New task with relevant context** — Prefer a worker marked `available` when its prior decisions, tests or debugging history will help. Match the provider. Weigh relevance and recency. A `fork` starts an independent copy of that conversation. A `handoff` supplies the worker's report and changed paths without its conversation. Both get a new tab, branch and checkout. An unmerged worker can share knowledge. If the new task needs its code, use `after` and wait for integration. Never repurpose the original tab for a different task.
+4. **Fresh worker** — Choose fresh when work is unrelated, evidence is stale, a clean perspective is useful or no source clearly fits. Keep reviewers and council members independent. Never use an arbitrary provider session or the last open tab.
+5. Record a short, concrete English reason for each choice. For `spawn`, pass `--reuse-from ID` or `--fresh` with `--reason '...'`. For plans, set `reuse_from` to the source task ID or JSON `null` for fresh, plus `reason`. A direct dependency may be selected in advance. Recheck the inventory before `run` and use `run --task ID` with the same choice flags to revise a queued decision. Confirm the recorded decision and actual launch before reporting what was reused. If a provider cannot open a saved session, check the failed tab and use `resume ID --fresh` after it closes.
+
 ## Coordinate
 
 - **auto** — As coordinator, inspect the project and translate the goal into verifiable tasks. Use the installed poteto-mode workflow when available. Choose one worker for a small change. For independent ownership boundaries, build a parallel plan. Avoid splitting work across agents that need to edit the same files. Use the user's provider preference when given.
-- **spawn** — Run `rex-flow spawn login claude 'Fix the login redirect and add a regression test'`. Use a unique lowercase task ID. Workers start from the current committed HEAD. Local commits belong on the task branch only.
+- **spawn** — Apply **Choose a worker**. For example, run `rex-flow spawn login claude 'Fix the login redirect and add a regression test' --reuse-from auth --reason 'Auth traced this redirect in the callback handler.'`. Use a unique lowercase task ID. Workers start from the current committed HEAD. Local commits belong on the task branch only.
 - **parallel** — Save an English JSON plan with this shape in a fresh temporary file. Keep it available for the user if execution is blocked. No commands or credentials in the plan.
 
   ```json
   {"tasks":[
-    {"id":"api","agent":"codex","goal":"Implement the endpoint and test its response."},
-    {"id":"ui","agent":"claude","goal":"Build the form against the agreed mock contract."},
-    {"id":"integration","agent":"codex","goal":"Test the form against the real endpoint.","after":["api","ui"]}
+    {"id":"api","agent":"codex","goal":"Implement the endpoint and test its response.","reuse_from":null,"reason":"No prior worker knows this endpoint."},
+    {"id":"ui","agent":"claude","goal":"Build the form against the agreed mock contract.","reuse_from":null,"reason":"Independent UI work."},
+    {"id":"integration","agent":"codex","goal":"Test the form against the real endpoint.","after":["api","ui"],"reuse_from":"api","reason":"The endpoint worker knows the error cases."}
   ]}
   ```
 
-  Run `rex-flow parallel FILE --dry-run` to validate. When dispatch is requested, run `rex-flow parallel FILE` once. If blocked, check saved status before proceeding. Use `rex-flow run` for queued tasks once the blocker clears or their dependencies have been merged.
+  Run `rex-flow parallel FILE --dry-run` to validate. When dispatch is requested, run `rex-flow parallel FILE` once. An automatic choice marked `decided when ready` can inherit context after dependencies merge. Use `rex-flow run` for queued tasks once the blocker clears or their dependencies have been merged. A nonzero exit can mean some tasks started while others stayed queued. Check status and the agent inventory, then revise only the affected tasks with `run --task ID` and an explicit choice.
 - **status** — Inspect `status --json` and `show ID` for evidence. A live pane or idle agent is not proof of success. A nonzero task `exit_code` or council member in `exit_codes` means Codex exited, even if its tab is waiting for Return. Check the error in that exact tab. After it closes, retry the original role with `review ID`, `resume ID` or `council continue ID`. Avoid duplicate tasks. Report blockers and verification gaps. Do not poll indefinitely.
-- **resume** — If a handoff is pending or a provider switch is requested, follow Agent handoff above. Otherwise, after the old tab closes, run `resume ID`. A fresh conversation continues from the same checkout and notes. Use `--note '...'` for new instructions. Review findings are included.
+- **resume** — If a handoff is pending or a provider switch is requested, follow Agent handoff above. Otherwise, after the old tab closes, run `resume ID` to resume the same worker conversation when identifiable, including after a worker crash. For an uncertain launch, verify the tab is absent or closed before using `--checked` to retry the original resume or fork. If Codex itself failed on a resume or fork, the next attempt uses the checkout and notes. Use `--fresh` to request that explicitly. Use `--note '...'` for new instructions. Review findings are included.
 - **review** — Run `review ID` once the worker has committed and recorded verification. The other provider reviews a detached snapshot. If the requested reviewer is the worker, explain that an independent review requires the other provider. Check findings with `show ID`. Route changes back via resume and review the new commit.
 - **merge** — Only on an explicit integration request, inspect the report and target branch, then run `merge ID` from the original checkout. Stop on conflict or stale evidence. Verify integrated behavior and report the result. Never push, publish, or remove worktrees as a side effect.
 

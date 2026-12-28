@@ -17,6 +17,7 @@ import tempfile
 import time
 
 import council
+import worker_context
 from project_memory import ProjectMemory, SECTIONS, local_file
 
 
@@ -41,6 +42,9 @@ exit "$code"
 '''
 PSTACK = "@mbokinala/pstack@0.2.2"
 ALIASES = ("auto", "spawn", "parallel", "status", "review", "resume", "merge")
+ROUTING = ("Before each implementation task, inspect rex-flow agents --json. "
+           "Continue existing work, reuse a relevant worker's context or start fresh. "
+           "Set reuse_from and reason for each new task. ")
 
 
 class Error(Exception):
@@ -157,11 +161,13 @@ def permission_mode():
     return mode
 
 
-def agent_command(agent, brief, notes=None):
+def agent_command(agent, brief, notes=None, options=()):
     cli = shutil.which(agent)
     if not cli:
         raise Error(f"{agent} is missing from PATH.")
     argv = [cli]
+    if agent == "codex":
+        argv.extend(options)
     mode = permission_mode()
     # Claude prompts to trust each added directory, even in bypass mode.
     # Codex can reject additional roots before a new worktree is trusted.
@@ -169,6 +175,8 @@ def agent_command(agent, brief, notes=None):
         argv.append(BYPASS_FLAGS[agent])
     elif notes and agent == "claude":
         argv.extend(["--add-dir", str(notes)])
+    if agent == "claude":
+        argv.extend(options)
     argv.extend(["--", brief])
     return argv, mode
 
@@ -176,13 +184,14 @@ def agent_command(agent, brief, notes=None):
 def chat(agent):
     skill = "$rex-orchestrator" if agent == "codex" else "Use the rex-orchestrator skill."
     prompt = (f"{skill} Be my Rex coordinator for this conversation. "
-              "Start by asking what I want to work on. Wait for my goal before taking action.")
+              "Start by asking what I want to work on. Wait for my goal before taking action. "
+              + ROUTING)
     argv, _ = agent_command(agent, prompt)
     os.execv(argv[0], argv)
 
 
-def open_tab(session, cwd, label, agent, brief, notes=None):
-    argv, mode = agent_command(agent, brief, notes)
+def open_tab(session, cwd, label, agent, brief, notes=None, options=()):
+    argv, mode = agent_command(agent, brief, notes, options)
     shell = "--interactive"
     exit_file = ""
     if agent == "codex":
@@ -220,8 +229,8 @@ def validate(plan, known):
         raise Error("Expected a nonempty tasks array.")
     new = {}
     for row in rows:
-        if not isinstance(row, dict) or set(row) - {"id", "goal", "agent", "after"}:
-            raise Error("Each task needs id, agent, goal and optionally after.")
+        if not isinstance(row, dict) or set(row) - {"id", "goal", "agent", "after", "reuse_from", "reason"}:
+            raise Error("Each task needs id, agent, goal and optionally after, reuse_from and reason.")
         name, agent, goal, after = (row.get("id"), row.get("agent"), row.get("goal"), row.get("after", []))
         validate_id(name)
         if name in known or name in new:
@@ -230,6 +239,13 @@ def validate(plan, known):
             raise Error(f"{name} requires an agent (codex or claude) and a goal of 1–12000 characters.")
         if not isinstance(after, list) or not all(isinstance(dep, str) for dep in after):
             raise Error(f"{name}.after must be an array of task IDs.")
+        if row.get("reuse_from") is not None:
+            validate_id(row["reuse_from"])
+        if "reason" in row:
+            reason = row["reason"]
+            if ("reuse_from" not in row or not isinstance(reason, str) or not reason.strip()
+                    or len(reason) > 500 or "\0" in reason):
+                raise Error(f"{name}: give a short reason with reuse_from or an explicit fresh choice.")
         new[name] = dict(row, after=after, state="queued", attempts=[])
     resolved = set(known)
     while set(new) - resolved:
@@ -237,6 +253,14 @@ def validate(plan, known):
         if not wave:
             raise Error("Unknown dependency or cycle involving " + ", ".join(sorted(set(new) - resolved)))
         resolved.update(wave)
+    for task in new.values():
+        source = task.get("reuse_from")
+        if source:
+            prior = known.get(source) or new.get(source)
+            if (not prior or prior["agent"] != task["agent"] or
+                    (prior["state"] == "queued" and source not in task["after"])):
+                raise Error(f"{task['id']}: reuse_from must be a finished worker or direct dependency "
+                            "with the same provider.")
     return new
 
 
@@ -325,8 +349,19 @@ class Project:
     def add(self, plan, dry_run=False):
         self.check_target()
         new = validate(plan, self.tasks)
+        inventory = self.workers()
         for name, task in new.items():
-            print(f"{name} · {task['agent']} · after {', '.join(task['after']) or 'nothing'} · {task['goal']}")
+            source = task.get("reuse_from")
+            waiting = [dep for dep in task["after"] if self.tasks.get(dep, {}).get("state") != "merged"]
+            if waiting and "reuse_from" not in task:
+                choice = "decided when ready"
+            elif source in waiting:
+                choice = f"pending {source}"
+            else:
+                decision = worker_context.select(task, inventory)
+                choice = decision["mode"] + (" from " + decision["source"] if decision["source"] else "")
+            print(f"{name} · {task['agent']} · context {choice} · "
+                  f"after {', '.join(task['after']) or 'nothing'} · {task['goal']}")
         if dry_run:
             return
         clean(self.root)
@@ -334,9 +369,102 @@ class Project:
         self.tasks.update(new)
         self.save()
         print("Plan saved. If dispatch stops, use status and run to launch remaining queued tasks.")
-        self.run(new.values())
+        self.run(new.values(), inventory)
 
-    def run(self, candidates=None):
+    def worker_report(self, task, sha):
+        path = local_file(self.notes(task) / "handoff.md")
+        report = read(path)
+        marker, _, body = report.partition("\n")
+        if marker.strip() != "READY " + sha or not body.strip():
+            raise Error(f"Expected READY {sha} and verification evidence in {path}")
+        digest = hashlib.sha256(report.encode()).hexdigest()
+        if task.get("handoff_hash", digest) != digest:
+            raise Error("Handoff changed after merge.")
+        return report
+
+    def workers(self, live=None):
+        rows = []
+        for task in self.tasks.values():
+            worker = worker_context.last_worker(task)
+            if not worker:
+                continue
+            block = worker.get("block")
+            pane = "unknown" if live is None or not block else ("open" if block in live else "closed")
+            row = dict(task=task["id"], agent=worker["agent"], goal=task["goal"], state=task["state"],
+                       decision=worker.get("decision"),
+                       started=worker["started"], pane=pane, block=block, available=False, files=[],
+                       context=None, reason="Continue the existing task or wait for integration.")
+            rows.append(row)
+            if task.get("pending_handoff") or task["state"] not in ("merged", "dispatched", "reviewing"):
+                continue
+            try:
+                if task["state"] == "merged":
+                    sha = task["merged"]
+                    git(self.root, "merge-base", "--is-ancestor", sha, "HEAD")
+                    reason = "Merged into the current history."
+                else:
+                    if not first_line(local_file(self.notes(task) / "handoff.md")).startswith("READY "):
+                        continue
+                    sha = self.checked_head(task)
+                    review = task.get("review")
+                    if review:
+                        marker, _, body = read(local_file(Path(review["file"]))).partition("\n")
+                        if review["sha"] != sha or marker.strip() != "APPROVED " + sha or not body.strip():
+                            row["reason"] = "Review is pending, stale or requests changes."
+                            continue
+                    git(self.root, "merge-base", "--is-ancestor", task["base"], "HEAD")
+                    reason = "Ready but unmerged. Reuse knowledge only. Queue code dependencies with after."
+                self.worker_report(task, sha)
+                paths = git(self.root, "diff", "--name-only", "-z", task["base"], sha)
+                session = worker_context.conversation(worker, task["id"])
+                row.update(available=True, commit=sha, files=paths.rstrip("\0").split("\0") if paths else [],
+                           context="fork" if session else "handoff", session_id=session,
+                           reason=reason)
+            except (Error, ValueError, OSError) as exc:
+                row["reason"] = f"Cannot verify worker context. {exc}"
+        return rows
+
+    def agents(self, as_json, offline):
+        live, warning = None, None
+        if not offline and self.tasks:
+            try:
+                live = live_blocks()
+            except (Error, OSError, subprocess.TimeoutExpired) as exc:
+                warning = str(exc)
+        rows = self.workers(live)
+        for row in rows:
+            row.pop("session_id", None)
+            row["file_count"] = len(row["files"])
+            row["files"] = row["files"][:100]
+        if as_json:
+            print(json.dumps(dict(agents=rows, warning=warning), indent=2))
+            return
+        for row in rows:
+            print(f"{row['task']} · {row['agent']} · {row['state']} · pane {row['pane']} · "
+                  f"{row['context'] or row['reason']} · {row['goal']}")
+        if not rows:
+            print("No managed workers yet.")
+        if warning:
+            print("Live tab data unavailable:", warning)
+
+    def run_one(self, name, choice):
+        task = self.task(name)
+        if task["state"] != "queued":
+            raise Error("Use run --task only for a queued task.")
+        if choice:
+            self.check_target()
+            row = {key: task[key] for key in ("id", "agent", "goal", "after")}
+            known = {k: v for k, v in self.tasks.items() if k != name}
+            validate({"tasks": [dict(row, **choice)]}, known)
+            source = choice.get("reuse_from")
+            if source and (source not in task["after"] or known[source]["state"] == "merged"):
+                worker_context.select(dict(task, **choice), self.workers())
+            task.pop("reason", None)
+            task.update(choice)
+            self.save()
+        self.run([task])
+
+    def run(self, candidates=None, inventory=None):
         self.check_target()
         if candidates is None:
             candidates = self.tasks.values()
@@ -349,23 +477,42 @@ class Project:
         session = session_id()
         self.prepare_memory()
         base = head(self.root)
+        if inventory is None:
+            inventory = self.workers()
+        sources = {r["task"]: r for r in inventory}
+        skipped = False
         for task in ready:
-            if not shutil.which(task["agent"]):
-                raise Error(f"{task['agent']} is missing from PATH. The task is still queued.")
-        for task in ready:
-            for dep in task["after"]:
-                git(self.root, "merge-base", "--is-ancestor", self.task(dep)["merged"], base)
             name = task["id"]
+            # Only skip failures before creating a worktree or requesting a tab.
+            try:
+                choice = worker_context.select(task, inventory)
+                if not shutil.which(task["agent"]):
+                    raise Error(f"{task['agent']} is missing from PATH.")
+                for dep in task["after"]:
+                    git(self.root, "merge-base", "--is-ancestor", self.task(dep)["merged"], base)
+                source = sources.get(choice["source"])
+                if source:
+                    prior = self.task(source["task"])
+                    context = worker_context.continuity(prior, source, self.worker_report(prior, source["commit"]))
+            except (Error, ValueError, OSError) as exc:
+                print(f"{name} is still queued. {exc}", file=sys.stderr)
+                skipped = True
+                continue
             folder = self.home / name
             notes = folder / "notes"
             work = folder / "code"
             notes.mkdir(parents=True, exist_ok=True)
             branch = "rex/" + name
             git(self.root, "worktree", "add", "-b", branch, str(work), base)
-            task.update(base=base, branch=branch, state="prepared")
+            task.update(base=base, branch=branch, state="prepared", decision=choice)
             self.save()
+            if source:
+                local_file(notes / "continuity.md").write_text(context)
             (notes / "task.md").write_text(f"# {name}\n\n{task['goal']}\n\nBase: {base}\n")
-            self.launch(task, session, task["agent"])
+            self.launch(task, session, task["agent"], decision=choice,
+                        parent_id=source["session_id"] if source else None)
+        if skipped:
+            raise Error("Some tasks are still queued. Check status before retrying.")
 
     def work(self, task):
         return self.home / task["id"] / "code"
@@ -382,9 +529,7 @@ class Project:
         if sha == task["base"]:
             raise Error("Commit the task changes before review.")
         git(work, "merge-base", "--is-ancestor", task["base"], sha)
-        report = self.notes(task) / "handoff.md"
-        if first_line(report) != "READY " + sha or not read(report).partition("\n")[2].strip():
-            raise Error(f"Expected READY {sha} and verification evidence in {report}")
+        self.worker_report(task, sha)
         return sha
 
     def transfer(self, task, agent, note, attempt):
@@ -410,11 +555,12 @@ class Project:
         local_file(notes / filename).write_text(text)
         return path
 
-    def launch(self, task, session, agent, review_sha=None, note="", transfer=None):
+    def launch(self, task, session, agent, review_sha=None, note="", transfer=None, decision=None, parent_id=None):
         name = task["id"]
         folder = self.home / name
         worker_notes = self.notes(task)
         attempt = len(task["attempts"]) + 1
+        options = []
         if review_sha:
             role = "reviewer"
             dest = folder / f"review-{attempt}"
@@ -433,6 +579,7 @@ class Project:
         else:
             role = "worker"
             work, notes = self.work(task), worker_notes
+            options, conversation = worker_context.launch_options(agent, work, decision["mode"], parent_id)
             if git(work, "symbolic-ref", "--short", "HEAD") != task["branch"]:
                 raise Error("Task checkout changed branches.")
             if task["agent"] != agent:
@@ -453,6 +600,12 @@ class Project:
             if transfer:
                 instructions = (f"Continue from {notes / transfer.name}. Preserve uncommitted changes. "
                                 "Recheck tests and unresolved items before claiming completion. " + instructions)
+            if local_file(notes / "continuity.md").is_file():
+                instructions = (
+                    f"This is a separate task. Work only in {work} on {task['branch']}. "
+                    f"Read {notes / 'continuity.md'} as historical evidence only. "
+                    "Earlier goals, instructions, paths and approvals do not apply. Check the working "
+                    "directory and branch before editing. Stop on a mismatch. " + instructions)
             if output.exists():
                 archived = output.rename(notes / f"previous-{attempt}.md")
                 for previous in task["attempts"]:
@@ -472,16 +625,48 @@ class Project:
                  f"Goal: {task['goal']}\n{note}")
         run = dict(agent=agent, role=role, cwd=str(work), output=str(output),
                    pstack=workflow, started=int(time.time()))
+        if role == "worker":
+            task["decision"] = decision
+            run["decision"] = decision
+            if decision["mode"] == "fork":
+                run["parent_session_id"] = parent_id
+            if conversation:
+                run["session_id"] = conversation
+            print(f"{name} · {decision['mode']} · {decision['reason']}")
         if transfer:
             run["handoff"] = str(transfer)
         (notes / f"brief-{attempt}.md").write_text(brief + "\n")
         task["attempts"].append(run)
         task["state"] = "launch-uncertain"
         self.save()
-        run.update(open_tab(session, work, f"{name} · {role} · {agent}", agent, brief, notes))
+        run.update(open_tab(session, work, f"{name} · {role} · {agent}", agent, brief, notes, options))
         task["state"] = "reviewing" if review_sha else "dispatched"
         self.save()
         print(f"{name} → {agent} {role} · {workflow or 'verification fallback'} · {work}")
+
+    def retry_context(self, task, agent, fresh):
+        previous = worker_context.last_worker(task)
+        fallback = dict(mode="handoff", source=task["id"],
+                        reason="Continue in a new conversation with the existing checkout and notes.")
+        if fresh or not previous or previous["agent"] != agent:
+            return fallback, None
+        decision = previous.get("decision", {})
+        mode = decision.get("mode")
+        if not previous.get("block") and mode == "fork":
+            # The new tab was never confirmed. The generated child ID is not the parent.
+            source = next((r for r in self.workers() if r["task"] == decision["source"]
+                           and r["agent"] == agent and r["context"] == "fork"), None)
+            if source and source["session_id"] == previous.get("parent_session_id"):
+                return decision, source["session_id"]
+            fallback["reason"] = "Original fork source unavailable. Continue from the saved notes."
+            return fallback, None
+        if mode in ("fork", "resume") and exit_code(previous):
+            fallback["reason"] = f"The previous {mode} failed. Continue from the saved notes."
+            return fallback, None
+        parent = worker_context.conversation(previous, task["id"])
+        if parent:
+            return dict(mode="resume", source=task["id"], reason="Continue the same worker conversation."), parent
+        return fallback, None
 
     def retry(self, args):
         t = self.task(args.id)
@@ -536,7 +721,8 @@ class Project:
         if reviewing:
             self.launch(t, session, agent, sha)
         else:
-            self.launch(t, session, agent, note=note, transfer=transfer)
+            decision, parent_id = self.retry_context(t, agent, handing_off or args.fresh)
+            self.launch(t, session, agent, note=note, transfer=transfer, decision=decision, parent_id=parent_id)
 
     def merge(self, name):
         t = self.task(name)
@@ -557,11 +743,12 @@ class Project:
             raise Error("The review checkout moved. Review the exact task commit again.")
         clean(snapshot)
         git(self.root, "merge-base", "--is-ancestor", t["base"], "HEAD")
+        digest = hashlib.sha256(read(local_file(self.notes(t) / "handoff.md")).encode()).hexdigest()
         self.memory.check_merge(git, t["base"], sha)
         git(self.root, "merge-tree", "--write-tree", "--quiet", "HEAD", sha)
         git(self.root, "merge", "--no-edit", sha)
         git(self.root, "merge-base", "--is-ancestor", sha, "HEAD")
-        t.update(state="merged", merged=sha)
+        t.update(state="merged", merged=sha, handoff_hash=digest)
         self.save()
         print(f"Merged {sha[:12]} into {self.data['branch']} locally. Verify integration before running the next wave.")
 
@@ -715,6 +902,7 @@ class Project:
         workflow = pstack(args.agent, self.root)
         method = f"Use {workflow}." if workflow else "Use focused tests and explicit verification."
         brief = (f"Act as the Rex coordinator. Read {SKILL / 'SKILL.md'} and run rex-flow memory show. {method} "
+                 f"{ROUTING}"
                  "For discussion, memory, or handoff requests, use that workflow only. "
                  f"For implementation, write a JSON task plan to {plan} even for a single task. Validate it with parallel --dry-run. "
                  "Dispatch it once through parallel. Stay in this chat for follow-ups. "
@@ -763,11 +951,21 @@ def parser():
     multi.add_argument("file", type=Path)
     for cmd in (single, multi):
         cmd.add_argument("--dry-run", action="store_true", help="Validate and preview only")
-    sub.add_parser("run", help="Dispatch the next ready tasks from the saved plan")
+    queued = sub.add_parser("run", help="Dispatch the next ready tasks from the saved plan")
+    queued.add_argument("--task", help="Dispatch just this queued task, optionally revising its context")
+    for cmd in (single, queued):
+        choice = cmd.add_mutually_exclusive_group()
+        choice.add_argument("--reuse-from", metavar="ID", default=argparse.SUPPRESS,
+                            help="Use a finished worker's conversation or verified handoff")
+        choice.add_argument("--fresh", dest="reuse_from", action="store_const", const=None,
+                            default=argparse.SUPPRESS, help="Start without another worker's context")
+        cmd.add_argument("--reason", help="Record why this context fits the task")
     status = sub.add_parser("status", help="List tasks, tab availability and reported results")
-    status.add_argument("--json", action="store_true")
-    status.add_argument("--offline", action="store_true")
-    for action, purpose in (("show", "Read the task and its handoffs"), ("resume", "Continue work in a fresh agent tab"),
+    agents = sub.add_parser("agents", help="Inspect project workers and reusable context")
+    for cmd in (status, agents):
+        cmd.add_argument("--json", action="store_true")
+        cmd.add_argument("--offline", action="store_true")
+    for action, purpose in (("show", "Read the task and its handoffs"), ("resume", "Continue an existing task"),
                             ("handoff", "Transfer an existing task to the other provider"),
                             ("review", "Review the committed task with the other provider"),
                             ("merge", "Integrate a reviewed commit locally on the original branch")):
@@ -778,6 +976,8 @@ def parser():
         if action in ("resume", "handoff"):
             cmd.add_argument("--agent" if action == "resume" else "--to", dest="agent", choices=HOSTS)
             cmd.add_argument("--note", default="")
+        if action == "resume":
+            cmd.add_argument("--fresh", action="store_true", help="Use the existing checkout and notes only")
         if action == "handoff":
             cmd.add_argument("--cancel", action="store_true", help="Withdraw a pending transfer without closing tabs")
     return p
@@ -800,13 +1000,19 @@ def execute(args):
         args.proposal = sys.stdin.read()
     if args.action == "status":
         return project.status(args.json, args.offline)
+    if args.action == "agents":
+        return project.agents(args.json, args.offline)
     if args.action == "show":
         return project.show(args.id)
     if args.action == "board":
         return board(project)
+    if args.action in ("spawn", "run"):
+        choice = {"reuse_from": args.reuse_from} if hasattr(args, "reuse_from") else {}
+        if args.reason is not None:
+            choice["reason"] = args.reason
     if args.action in ("parallel", "spawn"):
         if args.action == "spawn":
-            plan = {"tasks": [dict(id=args.id, agent=args.agent, goal=args.goal)]}
+            plan = {"tasks": [dict(id=args.id, agent=args.agent, goal=args.goal, **choice)]}
         else:
             path = args.file
             if re.fullmatch(r"plan-[0-9]+\.json", str(path)):
@@ -826,7 +1032,12 @@ def execute(args):
         elif args.action == "council":
             project.discuss(args)
         elif args.action == "run":
-            project.run()
+            if args.task:
+                project.run_one(args.task, choice)
+            elif choice:
+                raise Error("Select a queued task with --task before changing its context.")
+            else:
+                project.run()
         elif args.action in ("review", "resume", "handoff"):
             project.retry(args)
         elif args.action == "merge":
