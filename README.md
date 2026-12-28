@@ -6,6 +6,12 @@ Run Claude Code and Codex side by side in [Rex](https://www.superlogical.com/rex
 
 Follow up with “Which tasks are blocked?” or “Merge just the login fix.” The coordinator handles the CLI. It checks status when asked or while working on a task. There is no background scheduler.
 
+### Updates in open conversations
+
+Before each project task or follow-up, the coordinator checks the installed Rex Orchestrator and seven shortcut skills. It loads the instructions on first use and whenever their contents change. Each conversation tracks its own revision. A refresh keeps the current goal, tabs, checkouts, project memory and permissions intact.
+
+Coordinators opened before this change receive a refresh notice on their next `doctor`, `status --json` or `agents --json` check. Idle tabs and running workers keep their current instructions. Refresh reads local files from the launcher installation. It never pulls from GitHub or injects messages into other tabs.
+
 ## Install on macOS
 
 Use a local Rex session with Python 3.9+, recent Git with `git merge-tree --write-tree --quiet`, and the signed-in `codex` and `claude` CLIs on PATH. Both providers are needed for cross-review.

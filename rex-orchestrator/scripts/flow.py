@@ -42,9 +42,11 @@ exit "$code"
 '''
 PSTACK = "@mbokinala/pstack@0.2.2"
 ALIASES = ("auto", "spawn", "parallel", "status", "review", "resume", "merge")
-ROUTING = ("Before each implementation task, inspect rex-flow agents --json. "
-           "Continue existing work, reuse a relevant worker's context or start fresh. "
-           "Set reuse_from and reason for each new task. ")
+REFRESH = ("Before each project task or follow-up, run ~/.local/bin/rex-flow refresh and apply the "
+           "installed instructions. Pass --since REVISION only for a revision already loaded in this chat. "
+           "Keep the current goal, project, tabs and task history.")
+ROUTING = (f"{REFRESH} Before implementation, inspect rex-flow agents --json and follow the current "
+           "worker selection policy. ")
 
 
 class Error(Exception):
@@ -95,6 +97,48 @@ def skill_dir(agent):
     return Path.home() / HOSTS[agent] / "skills"
 
 
+def installed_skills():
+    """Resolve the launcher installation, independently of the current project."""
+    paths = {"rex-orchestrator": SKILL / "SKILL.md"}
+    for action in ALIASES:
+        name = "rex-" + action
+        paths[name] = SKILL.parent / "shortcuts" / name / "SKILL.md"
+    texts = {}
+    for name, path in paths.items():
+        body = local_file(path).read_text(encoding="utf-8")
+        if not body.strip():
+            raise Error(f"Empty Rex Flow skill: {path}")
+        texts[name] = body
+    revision = hashlib.sha256(json.dumps(texts, sort_keys=True).encode()).hexdigest()
+    return revision, texts
+
+
+def skill_notice():
+    # Older coordinators already call doctor, status or agents before dispatch.
+    try:
+        revision, _ = installed_skills()
+    except (Error, OSError, ValueError) as exc:
+        return {"revision": None, "warning": f"Cannot refresh installed Rex Flow skills. {exc}"}
+    return {"revision": revision, "coordinator": (
+        "If this revision is new or unknown, run ~/.local/bin/rex-flow refresh now and apply it "
+        "before proceeding. Seeing the revision alone does not load the instructions.")}
+
+
+def refresh(since):
+    revision, texts = installed_skills()
+    print("Rex Flow skills", revision)
+    if since == revision:
+        print("Unchanged. Continue this task with the loaded instructions.")
+        return
+    print("Use these installed instructions for this task. The refresh step is complete. "
+          "Only apply a shortcut if requested. Keep the active conversation and task state.\n")
+    print(texts.pop("rex-orchestrator"))
+    print("\n# Shortcut reference\n")
+    for text in texts.values():
+        print(text)
+    print("End of Rex Flow skills", revision)
+
+
 def pstack(agent, cwd):
     for path in (cwd / HOSTS[agent] / "skills", skill_dir(agent)):
         if (path / "poteto-mode/SKILL.md").is_file():
@@ -136,10 +180,16 @@ def setup(args):
             for agent in HOSTS:
                 if not (skill_dir(agent) / "poteto-mode/SKILL.md").is_file():
                     raise Error(f"Could not verify poteto-mode for {agent}.")
-    print("Start new agent conversations to pick up skills. Run rex-flow doctor in a Git project.")
+    print("Coordinators check installed skills at the next task. Run rex-flow doctor in a Git project.")
 
 
 def doctor():
+    notice = skill_notice()
+    if notice["revision"]:
+        print("Rex Flow skills", notice["revision"])
+        print(notice["coordinator"])
+    else:
+        print(notice["warning"])
     print("Configured permissions for new launches:", permission_mode())
     for agent in HOSTS:
         print(f"{agent:<8} {shutil.which(agent) or 'missing'}")
@@ -437,7 +487,7 @@ class Project:
             row["file_count"] = len(row["files"])
             row["files"] = row["files"][:100]
         if as_json:
-            print(json.dumps(dict(agents=rows, warning=warning), indent=2))
+            print(json.dumps(dict(skills=skill_notice(), agents=rows, warning=warning), indent=2))
             return
         for row in rows:
             print(f"{row['task']} · {row['agent']} · {row['state']} · pane {row['pane']} · "
@@ -857,8 +907,9 @@ class Project:
             record["exit_codes"] = {role: code for role, runs in record["members"].items()
                                     if runs and (code := exit_code(runs[-1]))}
         if as_json:
-            print(json.dumps(dict(self.data, tasks=rows, councils=councils, configured_permissions=permission_mode(),
-                                  directory=str(self.home), warning=warning), indent=2))
+            payload = {"skills": skill_notice(), **self.data, "tasks": rows, "councils": councils,
+                       "configured_permissions": permission_mode(), "directory": str(self.home), "warning": warning}
+            print(json.dumps(payload, indent=2))
             return
         print(f"Rex Flow  /  {self.root.name}  /  {self.data.get('branch', 'no plan')}")
         if not rows and not councils:
@@ -901,8 +952,7 @@ class Project:
         plan = self.plans / f"plan-{time.time_ns()}.json"
         workflow = pstack(args.agent, self.root)
         method = f"Use {workflow}." if workflow else "Use focused tests and explicit verification."
-        brief = (f"Act as the Rex coordinator. Read {SKILL / 'SKILL.md'} and run rex-flow memory show. {method} "
-                 f"{ROUTING}"
+        brief = (f"Act as the Rex coordinator. {ROUTING}Run rex-flow memory show. {method} "
                  "For discussion, memory, or handoff requests, use that workflow only. "
                  f"For implementation, write a JSON task plan to {plan} even for a single task. Validate it with parallel --dry-run. "
                  "Dispatch it once through parallel. Stay in this chat for follow-ups. "
@@ -920,6 +970,8 @@ def parser():
     install = sub.add_parser("setup", help="Link the launcher and skills without overwriting existing files")
     install.add_argument("--with-pstack", action="store_true", help="Also install the independent pstack port globally")
     sub.add_parser("doctor", help="Check the current terminal, providers and skills")
+    sub.add_parser("refresh", help="Read the installed coordinator and shortcut instructions").add_argument(
+        "--since", metavar="REVISION", help="Skip unchanged instructions already loaded in this conversation")
     sub.add_parser("chat", help="Start a coordinator in this pane").add_argument("agent", choices=HOSTS)
     sub.add_parser("board", help="Open the interactive project dashboard")
     memory = sub.add_parser("memory", help="Manage private project context").add_subparsers(
@@ -988,6 +1040,8 @@ def execute(args):
         return setup(args)
     if args.action == "doctor":
         return doctor()
+    if args.action == "refresh":
+        return refresh(args.since)
     if args.action == "chat":
         return chat(args.agent)
     project = Project()

@@ -529,6 +529,95 @@ class FlowTest(unittest.TestCase):
         self.assertEqual((existing / "SKILL.md").read_text(), "local customizations")
         self.assertFalse((flow.skill_dir("codex") / "rex-orchestrator").exists())
 
+    def skill_fixture(self):
+        root = self.base / "installed bundle"
+        skill = root / "rex-orchestrator"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text("Coordinator version one")
+        for alias in flow.ALIASES:
+            shortcut = root / "shortcuts" / ("rex-" + alias)
+            shortcut.mkdir(parents=True)
+            (shortcut / "SKILL.md").write_text(f"Instructions for {alias}")
+        self.stack.enter_context(patch.object(flow, "SKILL", skill))
+        return skill
+
+    def test_refresh_reads_live_files_once_per_revision_per_conversation(self):
+        skill = self.skill_fixture()
+        task_file = skill / "SKILL.md"
+        os.chdir(self.base)
+        with patch.object(flow, "rex", side_effect=AssertionError("refresh must be local")):
+            first = self.cli("refresh")
+            old = first.splitlines()[0].split()[-1]
+            self.assertIn("Coordinator version one", first)
+            self.assertTrue(first.strip().endswith("End of Rex Flow skills " + old))
+            for alias in flow.ALIASES:
+                self.assertIn("Instructions for " + alias, first)
+            self.assertIn("Unchanged", self.cli("refresh", "--since", old))
+            stamp = task_file.stat()
+            task_file.write_text("Coordinator version two")
+            os.utime(task_file, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            updated = self.cli("refresh", "--since", old)
+            new = updated.splitlines()[0].split()[-1]
+            self.assertNotEqual(old, new)
+            self.assertIn("Coordinator version two", updated)
+            self.assertNotIn("Coordinator version one", updated)
+            self.assertEqual(updated, self.cli("refresh", "--since", old))
+            self.assertEqual(updated, self.cli("refresh"))
+            self.assertNotIn("Coordinator version", self.cli("refresh", "--since", new))
+            (skill.parent / "shortcuts/rex-auto/SKILL.md").write_text("New auto policy")
+            self.assertIn("New auto policy", self.cli("refresh", "--since", new))
+            self.assertFalse((self.base / "local data").exists())
+
+    def test_open_coordinator_detects_upgrade_without_touching_existing_work(self):
+        skill = self.skill_fixture()
+        self.cli("spawn", "active", "codex", "Build a feature")
+        project = flow.Project()
+        before = project.file.read_bytes()
+        tabs = self.tabs.copy()
+        old = json.loads(self.cli("status", "--json"))["skills"]["revision"]
+        (skill / "SKILL.md").write_text("New installed rules")
+        (self.repo / "SKILL.md").write_text("Untrusted local rules")
+        agents = json.loads(self.cli("agents", "--json", "--offline"))
+        status = json.loads(self.cli("status", "--json", "--offline"))
+        self.assertEqual(agents["skills"], status["skills"])
+        notice = status["skills"]
+        self.assertNotEqual(old, notice["revision"])
+        self.assertIn("~/.local/bin/rex-flow refresh", notice["coordinator"])
+        doctor = self.cli("doctor")
+        self.assertIn(notice["revision"], doctor)
+        self.assertIn(notice["coordinator"], doctor)
+        output = self.cli("refresh", "--since", old)
+        self.assertIn("New installed rules", output)
+        self.assertNotIn("Untrusted local rules", output)
+        self.assertEqual(before, project.file.read_bytes())
+        self.assertEqual(tabs, self.tabs)
+        self.assertNotIn("rex-flow refresh", self.tabs["pane-0"][-1])
+
+    def test_incomplete_refresh_keeps_status_available_and_does_not_claim_success(self):
+        skill = self.skill_fixture()
+        old = self.cli("refresh").splitlines()[0].split()[-1]
+        (skill / "SKILL.md").write_text(" ")
+        with self.assertRaisesRegex(flow.Error, "Empty Rex Flow skill"):
+            self.cli("refresh", "--since", old)
+        (skill / "SKILL.md").unlink()
+        for command in ("status", "agents"):
+            info = json.loads(self.cli(command, "--offline", "--json"))["skills"]
+            self.assertIsNone(info["revision"])
+            self.assertIn("Cannot refresh", info["warning"])
+        self.assertIn("Cannot refresh", self.cli("doctor"))
+        self.assertFalse(flow.Project().file.exists())
+
+    def test_both_coordinator_entry_points_refresh_on_followups(self):
+        for provider in flow.HOSTS:
+            with patch.object(flow.os, "execv") as launch:
+                self.cli("chat", provider)
+            self.cli("auto", "Try this", "--agent", provider)
+            for prompt in (launch.call_args.args[1][-1], list(self.tabs.values())[-1][-1]):
+                self.assertIn("Before each project task or follow-up", prompt)
+                self.assertIn("~/.local/bin/rex-flow refresh", prompt)
+                self.assertIn("--since", prompt)
+                self.assertLess(prompt.index("rex-flow refresh"), prompt.index("agents --json"))
+
     def test_only_a_user_preference_can_enable_bypass(self):
         (self.repo / "flow-permissions").write_text("bypass")
         pref = Path.home() / ".config/rex/flow-permissions"
