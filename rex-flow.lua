@@ -28,12 +28,46 @@ local function coordinator_tab(ctx, agent)
   open_tab("Rex · " .. agent, terminal(focused_cwd(ctx), coordinator_command(agent)))
 end
 
+local function codex_choices(...)
+  local result, err = rex.exec{ os.getenv("HOME") .. "/.local/bin/rex-flow", "conversations", ... }
+  if not result then error(err, 0) end
+  if not result.ok then error(result.stderr, 0) end
+  return result.stdout
+end
+
+local function choose_codex(ctx)
+  local list, err = rex.call("session.list", {})
+  if not list then error(err, 0) end
+  local sessions = {}
+  for _, session in ipairs(list.sessions or {}) do
+    local id = session.session_id
+    local current = id == ctx.session_id
+    local item = {
+      id = id, title = session.label ~= "" and session.label or id,
+      subtitle = (current and "Current session · " or "Rex · ") .. id:sub(-8),
+    }
+    if current then table.insert(sessions, 1, item) else table.insert(sessions, item) end
+  end
+  local session = rex.ui.pick{
+    title = "Open Orchestrator · Rex session", placeholder = "Search sessions", items = sessions,
+  }
+  if not session then return end
+  local choices = rex.json.decode(codex_choices(session))
+  local selection = rex.ui.pick{
+    title = "Codex conversation · " .. choices.directory,
+    placeholder = "Switch, resume or start a conversation", items = choices.items,
+  }
+  if not selection then return end
+  codex_choices(session, "--open", selection, "--directory", choices.directory)
+  if session ~= ctx.session_id then
+    rex.client.queue("session.select", { session_id = session })
+  end
+end
+
 rex.action{
   name = "rex_flow_chat",
-  title = "Rex: Talk to Codex",
-  run = function(ctx, args)
-    coordinator_tab(ctx, "codex")
-  end,
+  title = "Rex Flow: Choose Session and Codex Conversation",
+  run = choose_codex,
 }
 
 rex.action{

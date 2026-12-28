@@ -37,10 +37,14 @@ dofile(os.getenv("HOME") .. "/rex-flow/rex-flow.lua")
 | --- | --- |
 | Cmd+N | Replace the default New Session shortcut with a folder picker starting at home |
 | Ctrl+Cmd+N | Choose a folder and start a new Codex coordinator session |
-| Ctrl+Cmd+O | Open a Codex coordinator tab in the current directory |
+| Ctrl+Cmd+O | Choose a Rex session, then a Codex conversation |
 | Ctrl+Cmd+B | Show or reopen the Agents panel beside the focused terminal in a Git project |
 
 Choose a folder to go deeper or select **Open session here** to start. For a new project, choose **Create new folder…**, enter a name and press **Create and open session**. Both shortcuts start the session inside the new folder. Escape returns to the picker. Existing folders are never overwritten. This creates an empty directory, so initialize Git and make an initial commit before dispatching worktree tasks.
+
+**Ctrl+Cmd+O** lists existing Rex sessions with the current one first. The next picker uses the selected session’s focused local terminal directory, shown at the top. Choose **Open tab** to switch to a running Codex, **Start a new Orchestrator** to start fresh, or a saved conversation to resume it by ID. Escape cancels either picker without opening a tab or changing sessions.
+
+The history list uses the local Codex index and skips archived chats and subagents. Dates and short IDs distinguish conversations with the same title. If Rex reports the conversation ID of a running tab, it appears only once. Older tabs may appear separately from saved conversations. Choose **Open tab** to reuse one. Resuming preserves the conversation without sending a new prompt. If the index is unavailable, **Browse with Codex** opens the provider’s own picker.
 
 The command palette also offers **Rex: Talk to Claude** and **Rex Flow: Open Project Dashboard**.
 

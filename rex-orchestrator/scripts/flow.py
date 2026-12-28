@@ -17,6 +17,7 @@ import tempfile
 import time
 
 import council
+import conversations
 import delegation
 import runtime
 import controls
@@ -275,7 +276,8 @@ def agent_command(agent, brief, notes=None, options=()):
         argv.extend(["--add-dir", str(notes)])
     if agent == "claude":
         argv.extend(options)
-    argv.extend(["--", brief])
+    if brief is not None:
+        argv.extend(["--", brief])
     return argv, mode
 
 
@@ -314,12 +316,22 @@ def coordinator_monitor(anchor):
             print(f"Agent monitor unavailable: {exc}", file=sys.stderr)
 
 
-def chat(agent):
+def chat(agent, resume=None):
     skill = "$rex-orchestrator" if agent == "codex" else "Use the rex-orchestrator skill."
     prompt = (f"{skill} Be my Rex coordinator for this conversation. "
               "Start by asking what I want to work on. Wait for my goal before taking action. "
               + ROUTING)
-    argv, _ = agent_command(agent, prompt)
+    options = []
+    if resume:
+        if agent != "codex":
+            raise Error("Conversation selection is available for Codex.")
+        options = ["resume"]
+        if resume != "picker":
+            if resume not in conversations.saved(Path.cwd()):
+                raise Error("The selected Codex conversation is not in this folder.")
+            options.append(resume)
+        prompt = None
+    argv, _ = agent_command(agent, prompt, options=options)
     coordinator_monitor(os.environ.get("REX_BLOCK"))
     os.execv(argv[0], argv)
 
@@ -1174,7 +1186,13 @@ def parser():
     delegation.arguments(sub.add_parser("decide", help="Choose a strategy without launching agents"), HOSTS)
     sub.add_parser("refresh", help="Read the installed coordinator and shortcut instructions").add_argument(
         "--since", metavar="REVISION", help="Skip unchanged instructions already loaded in this conversation")
-    sub.add_parser("chat", help="Start a coordinator in this pane").add_argument("agent", choices=HOSTS)
+    chat_parser = sub.add_parser("chat", help="Start a coordinator in this pane")
+    chat_parser.add_argument("agent", choices=HOSTS)
+    chat_parser.add_argument("--resume", metavar="UUID", help="Reopen the selected Codex conversation")
+    picker = sub.add_parser("conversations", help="List or select Codex conversations in a Rex session")
+    picker.add_argument("session", metavar="SESSION")
+    picker.add_argument("--open", metavar="CHOICE")
+    picker.add_argument("--directory")
     sub.add_parser("board", help="Open the interactive project dashboard")
     panel = sub.add_parser("monitor", help="Watch the project's agents in this Rex session")
     display = panel.add_mutually_exclusive_group()
@@ -1263,7 +1281,12 @@ def execute(args):
     if args.action == "refresh":
         return refresh(args.since)
     if args.action == "chat":
-        return chat(args.agent)
+        return chat(args.agent, args.resume)
+    if args.action == "conversations":
+        result = conversations.pick(rex, args.session, args.open, args.directory, Path(__file__).resolve(), FAILURES)
+        if result is not None:
+            print(json.dumps(result))
+        return
     project = Project()
     project.launch_mode = getattr(args, "launch_mode", None)
     if args.action == "memory" and args.operation == "show":
