@@ -1,6 +1,6 @@
 # Rex Flow
 
-Run Claude Code and Codex side by side in [Rex](https://www.superlogical.com/rex). Describe the work in one conversation. Each task gets its own tab, Git branch, worktree and handoff. The other provider can review the exact commit before you merge it locally.
+Run Claude Code and Codex side by side in [Rex](https://www.superlogical.com/rex). Describe the work in one conversation. The coordinator can handle a small fix directly or delegate it. Each delegated task gets a background terminal, Git branch, worktree and handoff. The other provider can review the exact commit before you merge it locally.
 
 > Use Rex to have Claude fix the login redirect and Codex update the help page. Ask each to verify their change, then cross-review both. Leave the changes on their branches.
 
@@ -43,6 +43,33 @@ Choose a folder to go deeper or select **Open session here** to start. For a new
 
 The command palette also offers **Rex: Talk to Claude** and **Rex Flow: Open Project Dashboard**.
 
+### Background agents
+
+New coordinators opened with Rex Flow inside a Git checkout get an **Agents** split on the right. Workers, reviewers, handoffs and council members start in detached Rex terminals by default. They keep the same working directory, provider options and verification rules as a visible launch. Existing tabs stay where they are. Ask “Show my agents here” to add or reuse the monitor in an existing conversation.
+
+Focus the coordinator and press **Cmd+Shift+Enter** to hide or restore its side panel. Inside the monitor use the following keys.
+
+| Key | Effect |
+|---|---|
+| ↑ / ↓ | Select an agent |
+| Enter | Show a detached terminal below the monitor or focus an existing pane |
+| Esc | Hide the selected terminal from the monitor that attached it |
+| L | Inspect a snapshot of terminal output. Use Esc to return |
+| R | Confirm a new attempt for the latest closed worker or reviewer |
+| X | Confirm stopping a managed background terminal |
+| H | Toggle history, including older completions |
+| Q | Close the monitor and leave the agents running |
+
+**Return focus to the monitor before pressing Esc.** Closing a worker pane ends its process. Hiding it keeps the process alive. A terminal may contain private material. Output is displayed on demand and excluded from the activity history.
+
+The panel scopes Rex Flow terminals to this project and Rex session. It also lists native Claude background sessions and Codex child threads from this checkout and known worktrees, including sessions started outside Rex. Native entries are read-only. The Claude adapter uses the restricted local agents CLI. The Codex adapter checks the local read-only thread index and bounded lifecycle records. Missing or incompatible provider metadata can limit discovery. An open conversation alone does not prove the agent is working.
+
+Rex events wake the monitor. It also checks managed state about every four seconds and native sources about every ten seconds. After five minutes, completed entries move into history. When nothing is active, the panel shows recent completions. A private per-session history stores up to 256 changes in agent metadata. A completion or an exit never counts as approval. If a provider has no status after 25 seconds, inspect its terminal for startup or permission prompts.
+
+The launcher admits up to four active managed attempts per project by default. Set `REX_FLOW_MAX_ACTIVE` to a number from 1 to 128 to adjust this dispatch limit. Starting, blocked and unknown attempts occupy slots. Completed and established idle sessions can stay open. Ask the coordinator to run the next wave or continue the council as capacity frees up. Native sessions have their own lifecycle.
+
+For explicit CLI use, `--background` and `--tab` select placement for spawn, parallel, run, resume, review, handoff and council start or continue. Queued work retains its original mode. Use `monitor --json` or the `activity` field of `status --json` for a snapshot. Offline status does not contact providers. The commands `attach`, `detach`, `logs` and `stop` take a task ID, a council member such as `design:critic`, or a launch ID. Attach and detach use the current terminal or an explicit `--anchor BLOCK`. Stop requires `--confirm LAUNCH_ID`. Use `monitor --beside BLOCK` to add the monitor to an existing coordinator.
+
 ### Agent permissions
 
 By default, Rex Flow uses each provider's configured permissions. Coordinators, workers, reviewers, council members and handoffs all read the local file `~/.config/rex/flow-permissions` at launch. Setup leaves this file alone. Use `rex-flow doctor` to check the current mode.
@@ -57,6 +84,24 @@ Both CLIs can ask whether you trust a new repository before a session starts. Th
 
 Ask the coordinator in the language you use every day. The coordinator runs the commands and keeps project notes in English.
 
+### Adaptive delegation
+
+The coordinator checks the project and existing work before choosing how to proceed. It weighs complexity, regression risk, specialist knowledge, additional context, token cost and the time saved by parallel work. You can say “Do this yourself”, “Keep costs down”, “Continue with the login worker” or “Get a fresh perspective”.
+
+| Strategy | Typical choice | Example |
+| --- | --- | --- |
+| Direct | Questions, plans and small, low-risk changes that fit the conversation | Fix a typo and check the rendered text. |
+| Reuse | Continue a task or use relevant verified context in a separate worktree | Investigate another failure in a previously traced callback. |
+| Delegate | One isolated owner for a substantial change, specialist work or overlapping edits | Fix token expiry and add a regression test. |
+| Parallel | Independent deliverables with separate write paths and enough benefit to justify additional workers | Build an API and a form against an agreed contract. |
+| Council | An explicit debate or a complex, high-impact design choice | Compare two incompatible data migration designs before committing to either. |
+
+Direct edits stay in the coordinator's checkout for inspection. High-risk implementation favors one owner and an independent review. A cost-conscious request avoids automatic councils and parallel dispatch. It can also keep a bounded, low-risk change in the coordinator. Explicit workflow requests take precedence.
+
+The coordinator supplies its assessment to `rex-flow decide --json`. This read-only command returns the strategy, reason, action, expected new agents and review recommendation. The coordinator carries it out using the existing workflows. Cost is a qualitative estimate. Rex Flow does not measure provider billing.
+
+For example, `decide --json --scope src/api tests/api --scope src/form tests/form` describes two independent deliverables. A path already assigned to an unfinished task prompts the coordinator to inspect that task. Use `--files` on a single worker or `files` on each entry in a parallel plan to declare write paths. Validation rejects overlapping paths within a plan unless tasks are ordered by dependencies. The launcher includes the paths in worker and reviewer briefs. Filesystem permissions stay unchanged. Plans without `files` remain compatible.
+
 ### Choosing a worker
 
 > Fix the remaining login redirect bug. Then add a keyboard shortcut to the dashboard.
@@ -65,11 +110,11 @@ Before assigning each task, the coordinator checks the project's workers, includ
 
 | Situation | What happens |
 | --- | --- |
-| Same task | The coordinator checks the original tab. After it closes, it can resume the conversation in the existing checkout or start fresh with the task notes. |
+| Same task | The coordinator checks the original terminal. After it closes, it can resume the conversation in the existing checkout or start fresh with the task notes. |
 | Related new task | The coordinator selects a finished worker from the same provider. The new worker forks its conversation when identifiable and receives a copy of its handoff. If no conversation ID is available, only the handoff and changed paths carry over. |
 | Independent work | A fresh worker starts with the project memory and its own brief. Reviewers and council members always start independently. |
 
-New tasks keep separate tabs, branches and worktrees. A finished worker can share knowledge before a merge. A task that needs the actual code waits for integration through `after`. The launcher checks the worker's handoff against its commit and excludes pending transfers, incomplete work and unresolved reviews.
+New tasks keep separate terminals, branches and worktrees. A finished worker can share knowledge before a merge. A task that needs the actual code waits for integration through `after`. The launcher checks the worker's handoff against its commit and excludes pending transfers, incomplete work and unresolved reviews.
 
 A fork can inherit private conversation context within the same provider. The launcher uses a dedicated Claude session ID or looks up a unique Codex CLI thread ID for the exact worker checkout, launch time and brief prefix in the local index. It never selects the latest chat. Missing or incompatible indexes fall back to notes. If the provider has deleted a session, the coordinator can retry with `resume ID --fresh` once the failed tab closes.
 
@@ -97,7 +142,7 @@ The generated `.rex/.gitignore` excludes only the managed notes, handoffs, propo
 
 > Ask the council whether to split the billing service. Give me one recommendation before writing any code.
 
-Four independent tabs inspect the same commit and memory in separate detached worktrees. Codex covers architecture and security. Claude challenges assumptions and looks for a simpler solution. You can request one provider for all roles. Each tab uses the selected Rex Flow permission mode and your provider usage allowance.
+Four independent agents inspect the same commit and memory in separate detached worktrees. Codex covers architecture and security. Claude challenges assumptions and looks for a simpler solution. You can request one provider for all roles. Each tab uses the selected Rex Flow permission mode and your provider usage allowance.
 
 The coordinator checks for four complete reports, verifies the checkouts and reconciles the findings into one proposal in `.rex/councils/<id>/proposal.md`. Ask “What did the council decide?” to retrieve it. A proposal stays separate from accepted decisions until you approve it. Council members are instructed to leave the code untouched. Git worktrees do not enforce read-only access.
 
@@ -107,7 +152,7 @@ The coordinator checks for four complete reports, verifies the checkouts and rec
 
 The coordinator switches providers on the same Rex Flow task. The next agent gets the existing checkout, uncommitted changes, project memory, prior evidence, review feedback and next steps. The transfer record lives under `.rex/handoffs/<id>/`. It includes changed paths and worker reports. Private chat history stays with the original provider. The new work needs a fresh review before merging.
 
-If a previous tab is open, the request stays pending until that tab closes and the coordinator retries. Ask “Continue the handoff” after saving progress and exiting the old agent. You can also cancel a pending transfer. The coordinator never closes live tabs automatically.
+If a previous terminal is open, the request stays pending until that terminal closes and the coordinator retries. Ask “Continue the handoff” after saving progress and exiting the old agent. You can also cancel a pending transfer. The coordinator never closes live tabs automatically.
 
 ## How work moves
 
@@ -116,11 +161,13 @@ If a previous tab is open, the request stays pending until that tab closes and t
 3. A reviewer checks a separate detached checkout. Local merge requires an explicit request, a clean target and worktrees, matching commit IDs in the handoff and approval, and a successful conflict check. Rerun integration tests after merging.
 4. Tasks with dependencies wait until their prerequisites are merged. Ask the coordinator to launch the next wave. It never pushes or publishes changes as part of integration.
 
-The optional skills are `rex-auto`, `rex-spawn`, `rex-parallel`, `rex-status`, `rex-resume`, `rex-review` and `rex-merge`. For troubleshooting, run `~/.local/bin/rex-flow doctor` inside a Rex project terminal. Use `status --offline` if the Rex socket is unavailable. Inspect existing tabs before retrying a launch with an uncertain result.
+The optional skills are `rex-auto`, `rex-spawn`, `rex-parallel`, `rex-status`, `rex-resume`, `rex-review` and `rex-merge`. For troubleshooting, run `~/.local/bin/rex-flow doctor` inside a Rex project terminal. Use `status --offline` if the Rex socket is unavailable. Inspect existing terminals before retrying a launch with an uncertain result.
 
-If Rex times out opening a tab, the coordinator must check for an unrecorded tab before retrying with `--checked`. A checked retry preserves a known resume ID or retries the original fork if its source still matches. Use `--fresh` to continue from notes instead.
+Some agent shells lose the terminal's environment. Rex Flow checks `REX_BLOCK`, `REX_SESSION` and the location reported by Rex first. Without a location, it looks for a single session named after the Git root with a local Codex or Claude process running in that exact directory. It checks process metadata without reading terminal contents. If zero or multiple sessions match, dispatch stops and `doctor` reports an unresolved target. An explicit target that no longer exists also stops dispatch.
 
-If a Codex task exits with an error, its tab shows the message until you press Return. The coordinator can also see the exit code in task or council status. After an ordinary worker crash, the coordinator can resume an identifiable conversation. A nonzero exit on a fork or resume falls back to notes on the next attempt to avoid repeatedly reopening a failing session. Codex receives report paths in the brief and may ask for permission to write notes outside the checkout when using provider defaults.
+A detached launch has a persisted unique label and an idempotency key. After a timeout the launcher checks the session for a matching block. If the outcome remains uncertain, inspect all terminals including detached blocks before using `--checked`. A checked retry preserves a known resume ID or retries the original fork if its source still matches. Use `--fresh` to continue from notes instead.
+
+A background process records its exit status without waiting for input. A visible Codex tab waits for Return on failure. The coordinator can also see the exit code in task or council status. After an ordinary worker crash, the coordinator can resume an identifiable conversation. A nonzero exit on a fork or resume falls back to notes on the next attempt to avoid repeatedly reopening a failing session. Codex receives report paths in the brief and may ask for permission to write notes outside the checkout when using provider defaults.
 
 ## Local data and tests
 

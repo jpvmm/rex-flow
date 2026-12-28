@@ -27,13 +27,15 @@ class FlowTest(unittest.TestCase):
         os.chdir(self.repo)
         self.stack.enter_context(patch.dict(os.environ, {
             "REX_BLOCK": "original-pane", "XDG_DATA_HOME": str(self.base / "local data"),
-            "CODEX_HOME": str(self.base / "codex"),
+            "CODEX_HOME": str(self.base / "codex"), "REX_FLOW_MAX_ACTIVE": "16",
             "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
         }))
         self.stack.enter_context(patch.object(Path, "home", return_value=self.base / "user"))
         self.stack.enter_context(patch.object(flow, "rex", side_effect=self.rex))
         self.stack.enter_context(patch.object(flow.shutil, "which", side_effect=lambda exe: "/bin/" + exe))
+        self.stack.enter_context(patch("native.discover", return_value=([], [])))
         self.tabs = {}
+        self.background = {}
         self.commands = {}
         self.fail_launch = False
         flow.git(".", "init", "-b", "main")
@@ -42,11 +44,31 @@ class FlowTest(unittest.TestCase):
         self.commit(self.repo, "shared", "start")
 
     def rex(self, *args):
+        if args[:2] == ("session", "ls"):
+            return '{"sessions":[{"session_id":"original-pane"}]}'
         if args[:2] == ("session", "inspect"):
-            self.assertEqual(args[2], "--json")
+            self.assertEqual(args[2:], ("original-pane", "--json"))
             return "{}"
         if args[:2] == ("block", "ls"):
             return "\n".join(self.tabs)
+        if args[:2] == ("block", "call"):
+            self.assertEqual(args[4], "program_status")
+            return '{"records":[]}'
+        if args[:2] == ("api", "call"):
+            method, fields = args[-2:]
+            if method == "session.list_blocks":
+                return json.dumps(dict(blocks=[dict(block_id=b, label=self.background.get(b, {}).get("label"),
+                                                    placement="detached" if b in self.background else "placed")
+                                               for b in self.tabs]))
+            self.assertEqual(method, "session.new_block")
+            self.assertTrue(Path(fields["options"]["cwd"]).is_dir())
+            if self.fail_launch:
+                raise flow.Error("timeout")
+            key = f"pane-{len(self.tabs)}"
+            self.commands[key] = fields["options"]["command"]
+            self.background[key] = fields
+            self.tabs[key] = tuple(self.commands[key][6:])
+            return json.dumps(dict(block_id=key))
         self.assertEqual(args[:4], ("window", "new", "-s", "original-pane"))
         self.assertIn("--focus=false", args)
         self.assertTrue(Path(args[args.index("-c") + 1]).is_dir())
@@ -69,6 +91,229 @@ class FlowTest(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             flow.execute(flow.parser().parse_args(words))
         return out.getvalue()
+
+    def decide(self, *words):
+        return json.loads(self.cli("decide", "--json", *words))
+
+    def test_default_background_queued_capacity_and_explicit_tab(self):
+        with patch.dict(os.environ, {"REX_FLOW_MAX_ACTIVE":"1"}):
+            self.cli("spawn", "first", "codex", "Start")
+            self.cli("spawn", "second", "claude", "Wait", "--tab")
+            self.assertEqual(len(self.background), 1)
+            self.assertEqual(flow.Project().task("second")["state"], "queued")
+            self.tabs.clear()
+            self.cli("run")
+            task = flow.Project().task("second")
+            self.assertEqual(task["attempts"][0]["launch_mode"], "tab")
+            self.assertIn("window", task["attempts"][0])
+
+    def test_queued_council_never_duplicates_active_members(self):
+        with patch.dict(os.environ, {"REX_FLOW_MAX_ACTIVE":"2"}):
+            self.cli("council", "start", "design", "Advise")
+            self.assertEqual(len(self.tabs), 2)
+            self.cli("council", "continue", "design")
+            self.assertEqual(len(self.tabs), 2)
+            self.assertEqual(len(self.background), 2)
+            self.assertEqual(len({v["idempotency_key"] for v in self.background.values()}), 2)
+
+    def test_explicit_rex_targets_are_checked_without_changing_sessions(self):
+        with patch.dict(os.environ, {"REX_BLOCK": "preferred", "REX_SESSION": "other"}), \
+                patch.object(flow, "rex", return_value="{}") as rex:
+            self.assertEqual(flow.session_id(), "preferred")
+            rex.assert_called_once_with("session", "inspect", "preferred", "--json")
+            os.environ.pop("REX_BLOCK")
+            self.assertEqual(flow.session_id(), "other")
+            rex.assert_called_with("session", "inspect", "other", "--json")
+            rex.reset_mock()
+            rex.side_effect = flow.Error("unknown session")
+            with self.assertRaisesRegex(flow.Error, "unknown session"):
+                flow.session_id()
+            rex.assert_called_once_with("session", "inspect", "other", "--json")
+
+    def test_rex_location_precedes_project_discovery(self):
+        with patch.dict(os.environ, {"REX_BLOCK": "", "REX_SESSION": ""}), \
+                patch.object(flow, "rex", side_effect=['{"block_id":"known-pane"}', '{}']) as rex:
+            self.assertEqual(flow.session_id(), "known-pane")
+            rex.assert_called_with("session", "inspect", "known-pane", "--json")
+
+    def project_transport(self, sessions):
+        def respond(*args):
+            if args == ("whoami", "--json"):
+                return '{"host_id":"local"}'
+            if args == ("session", "ls", "--json"):
+                return json.dumps(dict(sessions=[dict(session_id=sid, label=row[0]) for sid, row in sessions.items()]))
+            if args[:3] == ("block", "ls", "-s"):
+                sid = args[3]
+                self.assertEqual(sessions[sid][0], self.repo.name)
+                return json.dumps(dict(blocks=[
+                    dict(block_id=f"{sid}-{index}", host_id=host, flavor="com.superlogical.terminal.shell")
+                    for index, (host, _, _) in enumerate(sessions[sid][1])]))
+            if args[:3] == ("block", "call", "-b"):
+                self.assertEqual(args[4:], ("process",))
+                sid, index = args[3].rsplit("-", 1)
+                host, name, cwd = sessions[sid][1][int(index)]
+                self.assertEqual(host, "local")
+                return json.dumps(dict(foreground=dict(name=name, cwd=str(cwd)) if name else None))
+            if args[:2] == ("session", "inspect"):
+                self.assertIn(args[2], sessions)
+                return "{}"
+            raise AssertionError(args)
+        return respond
+
+    def test_missing_rex_environment_finds_only_the_matching_agent_session(self):
+        other = self.base / "other" / self.repo.name
+        other.mkdir(parents=True)
+        sessions = {
+            "unrelated": ("different label", [("local", "codex", self.repo)]),
+            "same-label": (self.repo.name, [("local", "codex", other)]),
+            "matching": (self.repo.name, [("local", "zsh", self.repo), ("local", "codex", self.repo)]),
+        }
+        with patch.dict(os.environ, {"REX_BLOCK": "", "REX_SESSION": ""}), \
+                patch.object(flow, "rex", side_effect=self.project_transport(sessions)), \
+                patch.object(flow, "open_tab", return_value={"block": "worker"}) as launch:
+            self.assertIn("Session: matching", self.cli("doctor"))
+            self.assertFalse(flow.Project().home.exists())
+            self.cli("spawn", "docs", "claude", "Document behavior", "--tab")
+            self.assertEqual(launch.call_args.args[0], "matching")
+
+    def test_missing_rex_environment_never_guesses_from_label_or_focus(self):
+        sessions = {"unverified": (self.repo.name, [
+            ("remote", "codex", self.repo), ("local", "zsh", self.repo), ("local", None, None)])}
+        with patch.dict(os.environ, {"REX_BLOCK": "", "REX_SESSION": ""}), \
+                patch.object(flow, "rex", side_effect=self.project_transport(sessions)), \
+                patch.object(flow, "open_tab") as launch:
+            report = self.cli("doctor")
+            self.assertIn("Rex is reachable. Found 0 matching sessions", report)
+            self.assertNotIn("Session unavailable", report)
+            sessions["one"] = (self.repo.name, [("local", "claude", self.repo)])
+            sessions["two"] = (self.repo.name, [("local", "codex", self.repo)])
+            with self.assertRaisesRegex(flow.SessionTargetError, "2 matching sessions"):
+                self.cli("auto", "Test")
+            launch.assert_not_called()
+
+    def test_adaptive_decisions_are_read_only_and_work_without_rex(self):
+        with patch.dict(os.environ, {"REX_BLOCK": "", "REX_SESSION": ""}), \
+                patch.object(flow, "rex", side_effect=AssertionError("Unexpected Rex access")):
+            for kind in ("question", "plan"):
+                decision = self.decide("--kind", kind, "--complexity", "complex", "--risk", "high")
+                self.assertEqual(decision["strategy"], "direct")
+                self.assertEqual(decision["new_agents"], 0)
+            small = ("--complexity", "small", "--risk", "low", "--scope", "README.md")
+            self.assertEqual(self.decide(*small)["strategy"], "direct")
+            self.assertEqual(self.decide("--risk", "low", "--lean")["strategy"], "direct")
+            self.assertEqual(self.decide(*small, "--context", "heavy")["strategy"], "delegate")
+            self.assertEqual(self.decide(*small, "--specialty", "accessibility")["strategy"], "delegate")
+            self.assertEqual(self.decide(*small, "--fresh")["strategy"], "delegate")
+            self.assertEqual(self.decide(*small, "--agent", "claude")["agent"], "claude")
+            self.assertEqual(self.decide("--complexity", "complex", "--risk", "high", "--solo")["strategy"], "direct")
+            self.assertFalse(flow.Project().home.exists())
+            self.assertFalse((self.repo / ".rex").exists())
+            self.assertFalse(self.tabs)
+
+    def test_council_requires_a_real_decision_or_explicit_request(self):
+        high = ("--complexity", "complex", "--risk", "high")
+        choice = self.decide(*high, "--kind", "decision")
+        self.assertEqual(choice["strategy"], "council")
+        self.assertEqual(choice["new_agents"], len(flow.council.ROLES))
+        self.assertEqual(self.decide(*high, "--kind", "decision", "--lean")["strategy"], "direct")
+        self.assertEqual(self.decide("--kind", "decision")["strategy"], "direct")
+        self.assertEqual(self.decide("--council")["strategy"], "council")
+        implementation = self.decide(*high, "--scope", "api", "--scope", "web")
+        self.assertEqual(implementation["strategy"], "delegate")
+        self.assertTrue(implementation["review_recommended"])
+        self.assertFalse(self.tabs)
+
+    def test_parallel_requires_separate_scopes_and_sufficient_benefit(self):
+        groups = ("--scope", "src/api", "tests/api", "--scope", "src/web", "tests/web")
+        choice = self.decide(*groups)
+        self.assertEqual((choice["strategy"], choice["new_agents"]), ("parallel", 2))
+        self.assertEqual(self.decide(*groups, "--lean")["strategy"], "delegate")
+        for other in ("src/API", "src/./api/handler.py", "src", "tests/api"):
+            choice = self.decide("--scope", "src/api", "tests/api", "--scope", other)
+            self.assertEqual(choice["strategy"], "delegate")
+            self.assertIn("Overlapping", choice["reason"])
+        self.assertEqual(self.decide("--scope", "api", "--scope", "api-v2")["strategy"], "parallel")
+        self.assertFalse(self.tabs)
+
+    def test_declared_write_paths_are_checked_before_saving_or_launching(self):
+        plan = self.base / "ownership.json"
+        rows = [dict(id="api", agent="codex", goal="Endpoint", files=["src/api"]),
+                dict(id="web", agent="claude", goal="Page", files=["src/API/shared.py"])]
+        plan.write_text(json.dumps(dict(tasks=rows)))
+        for extra in (["--dry-run"], []):
+            with self.assertRaisesRegex(flow.Error, "share write paths"):
+                self.cli("parallel", str(plan), *extra)
+        for path in ("../outside", "/etc", "./", "src/*"):
+            rows[1]["files"] = [path]
+            with self.assertRaises(ValueError):
+                flow.validate(dict(tasks=rows), {})
+        rows[1].pop("files")
+        with self.assertRaisesRegex(flow.Error, "every task"):
+            flow.validate(dict(tasks=rows), {})
+        self.assertFalse(flow.Project().home.exists())
+        rows[1]["files"] = ["src/web"]
+        rows[1]["after"] = ["api"]
+        rows.append(dict(id="integration", agent="codex", goal="Wire up", files=["src/api/main.py"], after=["web"]))
+        plan.write_text(json.dumps(dict(tasks=rows)))
+        self.cli("parallel", str(plan))
+        self.assertEqual(len(self.tabs), 1)
+        self.assertEqual(flow.Project().task("integration")["state"], "queued")
+
+    def test_adaptive_reuse_distinguishes_continuation_and_new_task(self):
+        self.cli("spawn", "login", "codex", "Fix redirect")
+        current = self.decide("--existing", "login")
+        self.assertEqual((current["strategy"], current["action"], current["new_agents"]), ("reuse", "inspect", 0))
+        with self.assertRaisesRegex(ValueError, "unavailable"):
+            self.decide("--reuse-from", "login")
+        with self.assertRaisesRegex(ValueError, "handoff"):
+            self.decide("--existing", "login", "--agent", "claude")
+        self.finish("login", "redirect.py", "redirect")
+        self.cli("merge", "login")
+        original = flow.Project().file.read_bytes()
+        with self.assertRaisesRegex(ValueError, "unfinished"):
+            self.decide("--existing", "login")
+        choice = self.decide("--scope", "redirect.py")
+        self.assertEqual((choice["strategy"], choice["source"], choice["agent"]), ("reuse", "login", "codex"))
+        self.assertEqual((choice["action"], choice["new_agents"]), ("spawn", 1))
+        self.assertEqual(self.decide("--scope", "redirect.py", "--fresh")["strategy"], "delegate")
+        self.assertEqual(self.decide("--scope", "redirect.py", "--agent", "claude")["strategy"], "delegate")
+        self.assertEqual(self.decide("--scope", "redirect.py", "missing.py")["strategy"], "delegate")
+        self.assertEqual(original, flow.Project().file.read_bytes())
+        self.assertEqual(len(self.tabs), 2)
+        self.cli(choice["action"], "retry", choice["agent"], "Handle retry", "--reuse-from", choice["source"],
+                 "--reason", choice["reason"])
+        self.assertIn("continuity.md", self.tabs["pane-2"][-1])
+
+    def test_coordinators_consult_policy_without_forcing_a_worker(self):
+        (self.repo / "shared").write_text("user edits")
+        with patch.object(flow.os, "execv") as launch:
+            self.cli("chat", "codex")
+        self.cli("auto", "Explain the changes", "--agent", "claude")
+        for prompt in (launch.call_args.args[1][-1], self.tabs["pane-0"][-1]):
+            self.assertIn("rex-flow decide --json", prompt)
+            self.assertIn("without starting a worker", prompt)
+            self.assertNotIn("even for a single task", prompt)
+        self.assertEqual(len(self.tabs), 1)
+        self.assertFalse(flow.Project().file.exists())
+        self.assertFalse((self.repo / ".rex").exists())
+        with self.assertRaisesRegex(flow.Error, "set aside"):
+            self.cli("spawn", "worker", "codex", "Edit")
+        self.assertEqual((self.repo / "shared").read_text(), "user edits")
+
+    def test_active_owner_is_inspected_before_direct_or_parallel_edits(self):
+        self.cli("spawn", "router", "codex", "Fix routing", "--files", "src/routes", "tests/routing.py")
+        self.assertIn('["src/routes", "tests/routing.py"]', self.tabs["pane-0"][-1])
+        worker = json.loads(self.cli("agents", "--json"))["agents"][0]
+        self.assertEqual(worker["planned_files"], ["src/routes", "tests/routing.py"])
+        for extra in (["--risk", "low", "--complexity", "small"], ["--scope", "docs"]):
+            choice = self.decide("--scope", "src/Routes/[id].ts", *extra)
+            self.assertEqual((choice["action"], choice["source"], choice["new_agents"]), ("inspect", "router", 0))
+        self.cli("spawn", "web", "claude", "Fix UI", "--files", "src/web")
+        with self.assertRaisesRegex(ValueError, "router, web"):
+            self.decide("--scope", "src")
+        self.assertEqual(len(self.tabs), 2)
+        self.finish("router", "shared", "routes")
+        self.assertIn("Flag edits outside", self.tabs["pane-2"][-1])
 
     def commit(self, work, file, contents):
         (work / file).write_text(contents)

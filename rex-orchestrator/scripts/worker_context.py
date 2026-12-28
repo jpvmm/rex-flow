@@ -28,7 +28,7 @@ def conversation(worker, task_id):
         index = home.resolve() / "state_5.sqlite"
         if not index.is_file():
             return None
-        query = "SELECT id FROM threads WHERE cwd = ? AND source = 'cli' AND archived = 0 "
+        query = "SELECT id FROM threads WHERE cwd = ? AND {origin} AND archived = 0 "
         params = [worker["cwd"]]
         if known:
             # A resumed thread was created before the latest attempt.
@@ -43,7 +43,12 @@ def conversation(worker, task_id):
             params.extend([worker["started"], prefix])
         db = sqlite3.connect(index.as_uri() + "?mode=ro", uri=True, timeout=0.2)
         try:
-            ids = db.execute(query + " LIMIT 2", params).fetchall()
+            columns = {row[1] for row in db.execute("PRAGMA table_info(threads)")}
+            origin = "source = 'cli'"
+            if {"thread_source", "originator"} <= columns:
+                origin = ("(source = 'cli' OR (source = 'vscode' AND originator = 'codex-tui' "
+                          "AND thread_source = 'user'))")
+            ids = db.execute(query.format(origin=origin) + " LIMIT 2", params).fetchall()
         finally:
             db.close()
         return str(UUID(str(ids[0][0]))) if len(ids) == 1 else None

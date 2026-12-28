@@ -1,6 +1,6 @@
 ---
 name: rex-auto
-description: Plan and dispatch a goal in Rex when the user invokes rex-auto.
+description: Choose how to handle a goal with adaptive delegation when the user invokes rex-auto.
 ---
 
-Read the installed `rex-orchestrator` skill (Codex: `~/.agents/skills/rex-orchestrator/SKILL.md`, Claude Code: `~/.claude/skills/rex-orchestrator/SKILL.md`). Use its memory, council or handoff workflow when requested. Apply **auto** for implementation goals.
+Read the installed `rex-orchestrator` skill (Codex: `~/.agents/skills/rex-orchestrator/SKILL.md`, Claude Code: `~/.claude/skills/rex-orchestrator/SKILL.md`). Follow explicit workflow requests. Otherwise apply **Adaptive delegation** and carry out the selected strategy, including direct work when appropriate.

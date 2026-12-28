@@ -1,0 +1,152 @@
+"""Rex Flow terminal identities, transport and managed agent inventory."""
+
+import json
+import os
+import time
+from pathlib import Path
+from uuid import uuid4
+
+from project_memory import local_file
+
+# No read after failure: nobody may be looking at this terminal.
+BACKGROUND = r'''
+status_file=$1
+work=$2
+shift 2
+if [[ -x "${1:h}/node" ]]; then export PATH="${1:h}:$PATH"; fi
+if [[ "${PWD:A}" != "${work:A}" ]]; then
+    code=125
+else
+    "$@"
+    code=$?
+fi
+(setopt noclobber; umask 077; printf '%d\n' "$code" > "$status_file")
+exit "$code"
+'''
+
+
+def api(rex, session, method, **fields):
+    return json.loads(rex("api", "call", "-s", session, method, fields))
+
+
+def blocks(rex, session):
+    response = api(rex, session, "session.list_blocks")
+    if not isinstance(response, dict) or "blocks" not in response:
+        raise ValueError("Rex did not return a block inventory.")
+    rows = response["blocks"]
+    if rows is None:
+        return {}
+    if not isinstance(rows, list) or any(not isinstance(b, dict) or not b.get("block_id")
+                                         or not b.get("placement") for b in rows):
+        raise ValueError("Incomplete Rex block inventory.")
+    return {b["block_id"]: b for b in rows}
+
+
+def attempts(project):
+    for task in project.tasks.values():
+        for run in task["attempts"]:
+            yield task["id"], run["role"], run
+    for council in project.councils.values():
+        for role, runs in council["members"].items():
+            for run in runs:
+                yield council["id"], role, run
+
+
+def target(rex, session):
+    location = json.loads(rex("session", "inspect", session, "--json"))
+    return location.get("session_id", session)
+
+
+def prepare(run, session, name, role, mode, notes):
+    token = uuid4().hex
+    run.update(launch_id=token, rex_session=session, launch_mode=mode)
+    if mode == "background":
+        run.update(label=f"RF {name} {role} {token} · close stops agent",
+                   exit_file=str(notes / (".rex-exit-" + token)))
+
+
+def create(rex, run, argv):
+    request = dict(flavor="com.superlogical.terminal.shell", label=run["label"],
+                   idempotency_key=run["launch_id"],
+                   options=dict(shell="none", cwd=run["cwd"], size=dict(columns=112, rows=32),
+                                command=["/bin/zsh", "-ic", BACKGROUND, "rex-flow",
+                                         run["exit_file"], run["cwd"], *argv]))
+    result = api(rex, run["rex_session"], "session.new_block", **request)
+    if not isinstance(result, dict) or not isinstance(result.get("block_id"), str) or not result["block_id"]:
+        raise ValueError("Missing block ID. Inspect the launch before retrying.")
+    run["block"] = result["block_id"]
+
+
+def reconcile(project, rex, selected=None, checked=False):
+    """Called only under the project lock. Never replay an ambiguous request."""
+    listing = {}
+    changed = False
+    for name, role, run in attempts(project):
+        if selected is not None and not any(run is r for r in selected):
+            continue
+        if run.get("block") or run.get("checked_absent") or not run.get("label") or not run.get("launch_id"):
+            continue
+        session = run["rex_session"]
+        if session not in listing:
+            if checked:
+                sessions = json.loads(rex("session", "ls", "--json")).get("sessions")
+                if not isinstance(sessions, list) or any(not isinstance(s, dict) or not s.get("session_id")
+                                                         for s in sessions):
+                    raise ValueError("Cannot establish which Rex sessions are live.")
+                if session not in {s["session_id"] for s in sessions}:
+                    listing[session] = {}
+                    continue
+            listing[session] = blocks(rex, session)
+        matches = [b for b in listing[session].values() if b.get("label") == run["label"]]
+        if len(matches) > 1:
+            raise ValueError("Duplicate launch labels. Inspect the Rex session before continuing.")
+        if not matches:
+            continue
+        run["block"] = matches[0]["block_id"]
+        task = project.tasks.get(name)
+        if task and task["attempts"] and task["attempts"][-1] is run and task.get("state") == "launch-uncertain":
+            task["state"] = "reviewing" if role == "reviewer" else "dispatched"
+        changed = True
+    if changed:
+        project.save()
+
+
+def exit_status(run):
+    if not run.get("exit_file"):
+        return None
+    path = local_file(Path(run["exit_file"]))
+    if not path.exists():
+        return None
+    value = path.read_text().strip()
+    return int(value) if value.isdecimal() and len(value) <= 3 else None
+
+
+def limit():
+    value = os.environ.get("REX_FLOW_MAX_ACTIVE", "4")
+    if not value.isdecimal() or not 1 <= int(value) <= 128:
+        raise ValueError("REX_FLOW_MAX_ACTIVE must be between 1 and 128.")
+    return int(value)
+
+
+def capacity(project, rex, active_blocks, errors):
+    from inventory import activity, records
+    available = limit()
+    counted = set()
+    for _, _, run in attempts(project):
+        block = run.get("block")
+        if not block and run.get("launch_id") and not run.get("checked_absent") and exit_status(run) is None:
+            available -= 1
+        if block in counted or block not in active_blocks:
+            continue
+        counted.add(block)
+        if exit_status(run) is not None:
+            continue
+        try:
+            statuses = json.loads(rex("block", "call", "-b", block, "program_status"))
+            state, _ = activity(records(statuses), run["agent"])
+        except errors:
+            state = "unknown"
+        if state not in ("idle", "done") or (
+                state == "idle" and time.time()-run["started"] < 15):
+            available -= 1
+    return max(available, 0)

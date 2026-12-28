@@ -30,8 +30,12 @@ def prompt(record, role, notes, workflow):
 
 def report(record, role):
     runs = record["members"][role]
-    if not runs or not runs[-1].get("block"):
+    if not runs:
         return ""
+    if not runs[-1].get("block"):
+        from runtime import exit_status
+        if not runs[-1].get("launch_id") or exit_status(runs[-1]) != 0:
+            return ""
     path = local_file(Path(runs[-1]["output"]))
     if not path.exists():
         return ""
@@ -42,7 +46,7 @@ def report(record, role):
 def summary(record, live=None):
     ready = [role for role in ROLES if report(record, role)]
     pending = [role for role in ROLES if role not in ready]
-    uncertain = [role for role, runs in record["members"].items() if runs and not runs[-1].get("block")]
+    uncertain = [role for role, runs in record["members"].items() if runs and role in pending and not runs[-1].get("block")]
     panes = {}
     for role, runs in record["members"].items():
         if not runs:

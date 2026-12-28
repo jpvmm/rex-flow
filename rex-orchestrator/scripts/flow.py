@@ -17,6 +17,10 @@ import tempfile
 import time
 
 import council
+import delegation
+import runtime
+import controls
+import inventory
 import worker_context
 from project_memory import ProjectMemory, SECTIONS, local_file
 
@@ -45,16 +49,21 @@ ALIASES = ("auto", "spawn", "parallel", "status", "review", "resume", "merge")
 REFRESH = ("Before each project task or follow-up, run ~/.local/bin/rex-flow refresh and apply the "
            "installed instructions. Pass --since REVISION only for a revision already loaded in this chat. "
            "Keep the current goal, project, tabs and task history.")
-ROUTING = (f"{REFRESH} Before implementation, inspect rex-flow agents --json and follow the current "
-           "worker selection policy. ")
+ROUTING = (f"{REFRESH} Before a change or design decision, inspect rex-flow agents --json and use "
+           "rex-flow decide --json with the current delegation policy. Follow its strategy. "
+           "Direct means do the work here without starting a worker. ")
 
 
 class Error(Exception):
     pass
 
 
-def command(*args, cwd=None, timeout=None):
-    p = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+class SessionTargetError(Error):
+    """The Rex server answered, but no unique local destination was established."""
+
+
+def command(*args, cwd=None, timeout=None, stdin=None):
+    p = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=timeout, input=stdin)
     if p.returncode:
         raise Error(p.stderr.strip() or p.stdout.strip() or f"{args[0]} exited {p.returncode}")
     return p.stdout.rstrip("\n")
@@ -78,18 +87,55 @@ def rex_path():
 
 
 def rex(*args):
-    return command(rex_path(), "--autostart=false", *args, timeout=20)
+    stdin = None
+    if isinstance(args[-1], dict):
+        stdin = json.dumps(args[-1])
+        args = (*args[:-1], "-")
+    timeout = 4 if args[:2] == ("block", "call") else 20
+    return command(rex_path(), "--autostart=false", *args, timeout=timeout, stdin=stdin)
 
 
 def live_blocks():
     return set(rex("block", "ls", "-A", "--short=false", "-q").splitlines())
 
 
+def project_session(host_id):
+    # A shared agent process can run commands without the terminal's Rex variables.
+    try:
+        root = Path(git(".", "rev-parse", "--show-toplevel")).resolve()
+    except Error as exc:
+        raise SessionTargetError("Rex is reachable. No terminal ID or Git project to match.") from exc
+    matches = set()
+    sessions = json.loads(rex("session", "ls", "--json"))["sessions"]
+    for session in sessions:
+        if session.get("label") != root.name:
+            continue
+        target = session["session_id"]
+        blocks = json.loads(rex("block", "ls", "-s", target, "--json"))["blocks"]
+        for block in blocks:
+            if (block.get("placement") == "detached" or not host_id or block.get("host_id") != host_id
+                    or block.get("flavor") != "com.superlogical.terminal.shell"):
+                continue
+            info = json.loads(rex("block", "call", "-b", block["block_id"], "process"))
+            foreground = info.get("foreground") or {}
+            cwd = foreground.get("cwd")
+            if (foreground.get("name") in HOSTS and cwd and Path(cwd).is_absolute()
+                    and Path(cwd).resolve() == root):
+                matches.add(target)
+                break
+    if len(matches) != 1:
+        raise SessionTargetError(
+            f"Rex is reachable. Found {len(matches)} matching sessions for {root}. "
+            "Specify the intended REX_SESSION or REX_BLOCK before dispatch.")
+    return matches.pop()
+
+
 def session_id():
     target = os.getenv("REX_BLOCK") or os.getenv("REX_SESSION")
     if not target:
-        raise Error("Open a terminal inside the intended local Rex session first.")
-    rex("session", "inspect", "--json")
+        location = json.loads(rex("whoami", "--json"))
+        target = location.get("block_id") or location.get("session_id") or project_session(location.get("host_id"))
+    rex("session", "inspect", target, "--json")
     return target
 
 
@@ -199,6 +245,8 @@ def doctor():
     for label, check in (("Session", session_id), ("Project", lambda: git(".", "rev-parse", "--show-toplevel"))):
         try:
             print(label + ":", check())
+        except SessionTargetError as exc:
+            print("Session target unresolved:", exc)
         except (Error, OSError, subprocess.TimeoutExpired) as exc:
             print(label + " unavailable:", exc)
 
@@ -231,12 +279,48 @@ def agent_command(agent, brief, notes=None, options=()):
     return argv, mode
 
 
+def open_monitor(root, anchor):
+    if not anchor or not anchor.startswith("block:"):
+        raise Error("Choose the coordinator pane by its full Rex block ID.")
+    session = runtime.target(rex, anchor)
+    panes = runtime.blocks(rex, session)
+    owner = panes.get(anchor)
+    if not owner or not owner.get("window_id"):
+        raise Error("The coordinator needs a visible terminal.")
+    for block, pane in panes.items():
+        if pane.get("window_id") == owner["window_id"] and pane.get("label") == "Agents":
+            process = json.loads(rex("block", "call", "-b", block, "process"))
+            program = process.get("foreground") or {}
+            script, cwd = program.get("script"), program.get("cwd")
+            if script and cwd and Path(cwd).resolve() == Path(root).resolve() and Path(script).resolve() == Path(__file__).resolve():
+                return block
+            raise Error("A different Agents pane is already present. Inspect it before adding another.")
+    result = rex("split", "-s", session, "-b", anchor, "--split=right", "--ratio", "33",
+                 "--label", "Agents", "--focus=false", "-c", str(root), "--interactive",
+                 "--env", "LANG=en_US.UTF-8", "--json", "--", sys.executable, "-B",
+                 str(Path(__file__).resolve()), "monitor")
+    return json.loads(result)["block_ids"][0]
+
+
+def coordinator_monitor(anchor):
+    if anchor and anchor.startswith("block:"):
+        try:
+            root = git(".", "rev-parse", "--show-toplevel")
+        except Error:
+            return
+        try:
+            open_monitor(root, anchor)
+        except FAILURES as exc:
+            print(f"Agent monitor unavailable: {exc}", file=sys.stderr)
+
+
 def chat(agent):
     skill = "$rex-orchestrator" if agent == "codex" else "Use the rex-orchestrator skill."
     prompt = (f"{skill} Be my Rex coordinator for this conversation. "
               "Start by asking what I want to work on. Wait for my goal before taking action. "
               + ROUTING)
     argv, _ = agent_command(agent, prompt)
+    coordinator_monitor(os.environ.get("REX_BLOCK"))
     os.execv(argv[0], argv)
 
 
@@ -261,11 +345,7 @@ def open_tab(session, cwd, label, agent, brief, notes=None, options=()):
 
 
 def exit_code(run):
-    if run.get("exit_file"):
-        value = read(local_file(Path(run["exit_file"]))).strip()
-        if re.fullmatch(r"[1-9][0-9]{0,2}", value):
-            return int(value)
-    return None
+    return runtime.exit_status(run) or None
 
 
 def validate_id(name):
@@ -278,9 +358,10 @@ def validate(plan, known):
     if not isinstance(rows, list) or not rows:
         raise Error("Expected a nonempty tasks array.")
     new = {}
+    scopes = {}
     for row in rows:
-        if not isinstance(row, dict) or set(row) - {"id", "goal", "agent", "after", "reuse_from", "reason"}:
-            raise Error("Each task needs id, agent, goal and optionally after, reuse_from and reason.")
+        if not isinstance(row, dict) or set(row) - {"id", "goal", "agent", "after", "reuse_from", "reason", "files"}:
+            raise Error("Each task needs id, agent, goal and optionally after, files, reuse_from and reason.")
         name, agent, goal, after = (row.get("id"), row.get("agent"), row.get("goal"), row.get("after", []))
         validate_id(name)
         if name in known or name in new:
@@ -289,6 +370,10 @@ def validate(plan, known):
             raise Error(f"{name} requires an agent (codex or claude) and a goal of 1–12000 characters.")
         if not isinstance(after, list) or not all(isinstance(dep, str) for dep in after):
             raise Error(f"{name}.after must be an array of task IDs.")
+        if "files" in row:
+            if not isinstance(row["files"], list) or not row["files"]:
+                raise Error(f"{name}.files must list intended write paths.")
+            scopes[name] = {delegation.path_key(p) for p in row["files"]}
         if row.get("reuse_from") is not None:
             validate_id(row["reuse_from"])
         if "reason" in row:
@@ -297,12 +382,24 @@ def validate(plan, known):
                     or len(reason) > 500 or "\0" in reason):
                 raise Error(f"{name}: give a short reason with reuse_from or an explicit fresh choice.")
         new[name] = dict(row, after=after, state="queued", attempts=[])
+    if scopes and len(scopes) != len(new):
+        raise Error("Include files for every task in a plan with declared ownership.")
     resolved = set(known)
+    ancestors = {}
     while set(new) - resolved:
         wave = {name for name, row in new.items() if set(row["after"]) <= resolved} - resolved
         if not wave:
             raise Error("Unknown dependency or cycle involving " + ", ".join(sorted(set(new) - resolved)))
+        for name in wave:
+            deps = new[name]["after"]
+            ancestors[name] = set(deps).union(*(ancestors.get(dep, set()) for dep in deps))
         resolved.update(wave)
+    for name, paths in scopes.items():
+        for other, other_paths in scopes.items():
+            if name >= other or other in ancestors[name] or name in ancestors[other]:
+                continue
+            if delegation.overlap(paths, other_paths):
+                raise Error(f"{name} and {other} share write paths. Combine them or order them with after.")
     for task in new.values():
         source = task.get("reuse_from")
         if source:
@@ -345,6 +442,7 @@ class Project:
         key = hashlib.sha256(os.fsencode(common)).hexdigest()[:16]
         data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
         self.home = data.resolve() / "rex-flow" / key
+        self.launch_mode = None
         self.file = self.home / "status.json"
         self.plans = self.home / "plans"
         self.load()
@@ -356,10 +454,13 @@ class Project:
         self.memory = ProjectMemory(self.data.get("memory_root", self.data.get("root", self.root)))
 
     @contextlib.contextmanager
-    def locked(self):
+    def locked(self, blocking=True):
         self.home.mkdir(mode=0o700, parents=True, exist_ok=True)
         with (self.home / ".lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+            except BlockingIOError:
+                raise Error("Project busy. Try again shortly.") from None
             self.load()
             yield
 
@@ -396,6 +497,27 @@ class Project:
         else:
             self.data.update(root=str(self.root), branch=branch)
 
+    def free_slots(self, live=None):
+        return runtime.capacity(self, rex, live if live is not None else live_blocks(), FAILURES)
+
+    def start_agent(self, run, session, name, role, brief, notes, options=(), mode=None):
+        target = runtime.target(rex, session)
+        mode = self.launch_mode or mode or "background"
+        runtime.prepare(run, target, name, role, mode, notes)
+        if mode == "background":
+            argv, run["requested_permissions"] = agent_command(run["agent"], brief, notes, options)
+            self.save()
+            try:
+                runtime.create(rex, run, argv)
+            except FAILURES:
+                runtime.reconcile(self, rex, [run])
+                if not run.get("block"):
+                    raise
+        else:
+            self.save()
+            run.update(open_tab(session, Path(run["cwd"]), f"{name} · {role} · {run['agent']}",
+                                run["agent"], brief, notes, options))
+
     def add(self, plan, dry_run=False):
         self.check_target()
         new = validate(plan, self.tasks)
@@ -416,6 +538,8 @@ class Project:
             return
         clean(self.root)
         self.prepare_memory()
+        for task in new.values():
+            task["launch_mode"] = self.launch_mode or "background"
         self.tasks.update(new)
         self.save()
         print("Plan saved. If dispatch stops, use status and run to launch remaining queued tasks.")
@@ -441,7 +565,7 @@ class Project:
             block = worker.get("block")
             pane = "unknown" if live is None or not block else ("open" if block in live else "closed")
             row = dict(task=task["id"], agent=worker["agent"], goal=task["goal"], state=task["state"],
-                       decision=worker.get("decision"),
+                       decision=worker.get("decision"), planned_files=task.get("files", []),
                        started=worker["started"], pane=pane, block=block, available=False, files=[],
                        context=None, reason="Continue the existing task or wait for integration.")
             rows.append(row)
@@ -495,7 +619,16 @@ class Project:
         if not rows:
             print("No managed workers yet.")
         if warning:
-            print("Live tab data unavailable:", warning)
+            print("Live terminal data unavailable:", warning)
+
+    def decide(self, args):
+        workers = self.workers() if args.kind == "change" and not (args.solo or args.council) else []
+        choice = delegation.decide(args, self.tasks, workers, len(council.ROLES))
+        if args.json:
+            print(json.dumps(choice, indent=2))
+            return
+        source = f" · {choice['source']}" if choice["source"] else ""
+        print(f"{choice['strategy']}{source} · {choice['reason']}")
 
     def run_one(self, name, choice):
         task = self.task(name)
@@ -531,8 +664,12 @@ class Project:
             inventory = self.workers()
         sources = {r["task"]: r for r in inventory}
         skipped = False
+        slots = self.free_slots() if any(runtime.attempts(self)) else runtime.limit()
         for task in ready:
             name = task["id"]
+            if slots <= 0:
+                print(f"{name} stays queued at the concurrency limit. Use run when a slot opens.")
+                continue
             # Only skip failures before creating a worktree or requesting a tab.
             try:
                 choice = worker_context.select(task, inventory)
@@ -553,14 +690,17 @@ class Project:
             work = folder / "code"
             notes.mkdir(parents=True, exist_ok=True)
             branch = "rex/" + name
+            task.update(base=base, branch=branch, state="preparing", decision=choice)
+            self.save()
             git(self.root, "worktree", "add", "-b", branch, str(work), base)
-            task.update(base=base, branch=branch, state="prepared", decision=choice)
+            task["state"] = "prepared"
             self.save()
             if source:
                 local_file(notes / "continuity.md").write_text(context)
             (notes / "task.md").write_text(f"# {name}\n\n{task['goal']}\n\nBase: {base}\n")
             self.launch(task, session, task["agent"], decision=choice,
                         parent_id=source["session_id"] if source else None)
+            slots -= 1
         if skipped:
             raise Error("Some tasks are still queued. Check status before retrying.")
 
@@ -613,10 +753,13 @@ class Project:
         options = []
         if review_sha:
             role = "reviewer"
-            dest = folder / f"review-{attempt}"
+            dest = Path(tempfile.mkdtemp(prefix=f"review-{attempt}-", dir=folder))
             notes, work = dest / "notes", dest / "code"
             notes.mkdir(parents=True)
+            task["preparing_review"] = str(work)
+            self.save()
             git(self.root, "worktree", "add", "--detach", str(work), review_sha)
+            task.pop("preparing_review")
             shutil.copyfile(worker_notes / "handoff.md", notes / "handoff.md")
             output = notes / "review.md"
             instructions = (
@@ -663,6 +806,13 @@ class Project:
                         previous["output"] = str(archived)
             task["agent"] = agent
             task.pop("pending_handoff", None)
+        if task.get("files"):
+            paths = json.dumps(task["files"], ensure_ascii=False)
+            instructions += f" Declared write paths for this task: {paths}."
+            if review_sha:
+                instructions += " Flag edits outside the declared scope."
+            else:
+                instructions += " Keep code edits within that scope. Report any needed expansion in the handoff."
         snapshot = local_file(notes / "project-memory.md")
         snapshot.write_text(self.memory.context())
         workflow = pstack(agent, work)
@@ -689,10 +839,10 @@ class Project:
         task["attempts"].append(run)
         task["state"] = "launch-uncertain"
         self.save()
-        run.update(open_tab(session, work, f"{name} · {role} · {agent}", agent, brief, notes, options))
+        self.start_agent(run, session, name, role, brief, notes, options, task.get("launch_mode"))
         task["state"] = "reviewing" if review_sha else "dispatched"
         self.save()
-        print(f"{name} → {agent} {role} · {workflow or 'verification fallback'} · {work}")
+        print(f"{name} → {agent} {role} · {run['launch_mode']} · {workflow or 'verification fallback'} · {work}")
 
     def retry_context(self, task, agent, fresh):
         previous = worker_context.last_worker(task)
@@ -720,6 +870,11 @@ class Project:
 
     def retry(self, args):
         t = self.task(args.id)
+        runtime.reconcile(self, rex, t["attempts"][-1:], args.checked)
+        if t["state"] == "preparing":
+            if not (self.work(t) / ".git").is_file() or head(self.work(t)) != t["base"]:
+                raise Error("Interrupted checkout creation. Inspect the checkout and branch before recovery.")
+            t["state"] = "prepared"
         if t["state"] in ("queued", "merged"):
             raise Error("Use run for queued tasks. Merged tasks are complete.")
         reviewing = args.action == "review"
@@ -736,8 +891,10 @@ class Project:
         transfer = None
         if t["state"] == "launch-uncertain":
             if not args.checked:
-                raise Error("Inspect Rex for an unrecorded tab first. If closed or absent, retry with --checked.")
+                raise Error("Inspect Rex for an unrecorded terminal first. If closed or absent, retry with --checked.")
             previous = t["attempts"][-1]
+            if not previous.get("block"):
+                previous["checked_absent"] = True
             if previous.get("handoff"):
                 transfer = Path(previous["handoff"])
         if reviewing:
@@ -763,10 +920,12 @@ class Project:
                 if handing_off:
                     t["pending_handoff"] = {"to": agent, "note": note}
                     self.save()
-                    print(f"Handoff to {agent} pending. Save progress and close the open {run['role']} tab "
+                    print(f"Handoff to {agent} pending. Save progress and close the open {run['role']} terminal "
                           f"before retrying handoff {args.id}. No new agent started.")
                     return
-                raise Error(f"Task still has an open {run['role']} tab. Continue there or close it first.")
+                raise Error(f"Task still has an open {run['role']} terminal. Continue there or close it first.")
+        if not self.free_slots(live):
+            raise Error("Concurrency limit reached. Retry when a slot opens.")
         self.prepare_memory()
         if reviewing:
             self.launch(t, session, agent, sha)
@@ -841,10 +1000,17 @@ class Project:
             return
 
         session = session_id()
+        if args.operation == "continue":
+            latest = [runs[-1] for runs in record["members"].values() if runs]
+            runtime.reconcile(self, rex, latest, args.checked)
         pending = council.summary(record)
         if pending["uncertain"] and not args.checked:
-            raise Error("Inspect Rex for unrecorded council tabs first. If absent, continue with --checked.")
-        live = live_blocks() if args.operation == "continue" else set()
+            raise Error("Inspect Rex for unrecorded council terminals first. If absent, continue with --checked.")
+        if pending["uncertain"]:
+            for role in pending["uncertain"]:
+                record["members"][role][-1]["checked_absent"] = True
+        live = live_blocks()
+        slots = self.free_slots(live)
         to_start = {}
         for role in pending["pending"]:
             runs = record["members"][role]
@@ -855,7 +1021,7 @@ class Project:
                 raise Error(f"{agent} is missing from PATH. A council can use a single provider with --agent.")
             to_start[role] = agent
         if not to_start:
-            print("All council members have reported or still have open tabs.")
+            print("All council members have reported or still have open terminals.")
             return
         self.prepare_memory()
         folder = self.home / "_councils" / name
@@ -865,7 +1031,12 @@ class Project:
             snapshot.write_text(self.memory.context())
             self.councils[name] = record
             self.save()
+        record.setdefault("launch_mode", self.launch_mode or "background")
+        self.save()
         for role, agent in to_start.items():
+            if slots <= 0:
+                print(f"{role} queued. Use council continue {name} when a slot opens.")
+                continue
             runs = record["members"][role]
             dest = Path(tempfile.mkdtemp(prefix=role + "-", dir=folder))
             work, notes = dest / "code", dest / "notes"
@@ -879,9 +1050,10 @@ class Project:
                        pstack=workflow, started=int(time.time()))
             runs.append(run)
             self.save()
-            run.update(open_tab(session, work, f"{name} · {role} · {agent}", agent, brief, notes))
+            self.start_agent(run, session, name, role, brief, notes, mode=record["launch_mode"])
+            slots -= 1
             self.save()
-            print(f"{name} → {role} · {agent} · {work}")
+            print(f"{name} → {role} · {agent} · {run['launch_mode']} · {work}")
 
     def status(self, as_json=False, offline=False):
         self.load()
@@ -909,6 +1081,11 @@ class Project:
         if as_json:
             payload = {"skills": skill_notice(), **self.data, "tasks": rows, "councils": councils,
                        "configured_permissions": permission_mode(), "directory": str(self.home), "warning": warning}
+            if not offline:
+                try:
+                    payload["activity"] = self.activity(runtime.target(rex, session_id()))
+                except FAILURES:
+                    payload["activity"] = {"agents": [], "warnings": ["Rex session unavailable"]}
             print(json.dumps(payload, indent=2))
             return
         print(f"Rex Flow  /  {self.root.name}  /  {self.data.get('branch', 'no plan')}")
@@ -921,15 +1098,41 @@ class Project:
                 if row.get("pending_handoff"):
                     detail = "handoff pending → " + row["pending_handoff"]["to"]
                 if row["exit_code"]:
-                    detail = f"Codex exited with code {row['exit_code']} · {detail}".rstrip(" ·")
+                    detail = f"{row['provider'].title()} exited with code {row['exit_code']} · {detail}".rstrip(" ·")
                 print(f"{row['id']:20} {row['provider']:8} {row['state']:18} {row['pane']:9} {detail}")
         for record in councils:
             print(f"Council {record['id']} · {record['state']} · {len(record['ready'])}/{len(council.ROLES)} reports"
                   f" · {record.get('proposal') or ', '.join(record['pending']) or record['topic']}")
             for role, code in record["exit_codes"].items():
-                print(f"  {role} · Codex exited with code {code}")
+                provider = record["members"][role][-1]["agent"]
+                print(f"  {role} · {provider.title()} exited with code {code}")
         if warning:
-            print("Live tab data unavailable:", warning)
+            print("Live terminal data unavailable:", warning)
+
+    def monitored_agents(self, session):
+        return inventory.managed(self, session, rex, FAILURES)
+
+    def activity(self, session):
+        managed = self.monitored_agents(session)
+        external, warnings = inventory.external(self)
+        return dict(agents=[a.public() for a in inventory.ordered(managed + external)], warnings=warnings)
+
+    def act(self, session, action, selected, anchor, confirmation):
+        with self.locked(blocking=False):
+            if action == "resume":
+                task, role, run = controls.resolve(self, selected.key)
+                if role not in ("worker", "reviewer") or self.task(task)["attempts"][-1] is not run:
+                    raise Error("Only the latest worker or review can resume here.")
+                if (not run.get("block") or run["block"] != selected.block or
+                        selected.placement != "closed" or run.get("rex_session") != session or
+                        run["block"] in live_blocks()):
+                    raise Error("Resume requires a confirmed closed attempt.")
+                args = parser().parse_args(["review" if role == "reviewer" else "resume", task])
+                import io
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.retry(args)
+                return "Started a new attempt."
+            return controls.control(self, session, rex, action, selected.key, anchor, selected, confirmation)
 
     def show(self, name):
         task = self.task(name)
@@ -944,22 +1147,20 @@ class Project:
                 print(f"\n{path}\n{read(path)}")
 
     def auto(self, args):
-        self.check_target()
         session = session_id()
-        clean(self.root)
-        self.prepare_memory()
         self.plans.mkdir(mode=0o700, parents=True, exist_ok=True)
         plan = self.plans / f"plan-{time.time_ns()}.json"
         workflow = pstack(args.agent, self.root)
         method = f"Use {workflow}." if workflow else "Use focused tests and explicit verification."
         brief = (f"Act as the Rex coordinator. {ROUTING}Run rex-flow memory show. {method} "
-                 "For discussion, memory, or handoff requests, use that workflow only. "
-                 f"For implementation, write a JSON task plan to {plan} even for a single task. Validate it with parallel --dry-run. "
-                 "Dispatch it once through parallel. Stay in this chat for follow-ups. "
+                 "For memory, handoff, review or merge requests, follow the corresponding workflow. "
+                 f"Only for parallel work, save the plan with write paths to {plan}, validate with "
+                 "parallel --dry-run and dispatch it once. Stay in this chat for follow-ups. "
                  "If blocked, check saved status and explain the blocker in plain language. "
                  "Handle retries for the user without duplicate launches or dashboard commands. "
                  "No merging, pushing or publishing.\nGoal: " + args.goal)
         tab = open_tab(session, self.root, "Coordinator · " + args.agent, args.agent, brief, self.plans)
+        coordinator_monitor(tab["block"])
         print(f"Coordinator opened in background tab {tab['window']}. Requested permissions: {tab['requested_permissions']}.")
         print(f"Plan location: {plan}")
 
@@ -970,10 +1171,22 @@ def parser():
     install = sub.add_parser("setup", help="Link the launcher and skills without overwriting existing files")
     install.add_argument("--with-pstack", action="store_true", help="Also install the independent pstack port globally")
     sub.add_parser("doctor", help="Check the current terminal, providers and skills")
+    delegation.arguments(sub.add_parser("decide", help="Choose a strategy without launching agents"), HOSTS)
     sub.add_parser("refresh", help="Read the installed coordinator and shortcut instructions").add_argument(
         "--since", metavar="REVISION", help="Skip unchanged instructions already loaded in this conversation")
     sub.add_parser("chat", help="Start a coordinator in this pane").add_argument("agent", choices=HOSTS)
     sub.add_parser("board", help="Open the interactive project dashboard")
+    panel = sub.add_parser("monitor", help="Watch the project's agents in this Rex session")
+    display = panel.add_mutually_exclusive_group()
+    display.add_argument("--json", action="store_true", help="Print a single activity snapshot")
+    display.add_argument("--beside", metavar="BLOCK", help="Open or reuse a monitor beside the coordinator")
+    for operation in ("attach", "detach", "logs", "stop"):
+        command_parser = sub.add_parser(operation, help=f"{operation.title()} a managed Rex agent")
+        command_parser.add_argument("target", help="Task ID, council:role or launch ID")
+        if operation in ("attach", "detach"):
+            command_parser.add_argument("--anchor", help="Visible pane ID (default: current pane)")
+        if operation == "stop":
+            command_parser.add_argument("--confirm", help="Full launch ID to confirm termination")
     memory = sub.add_parser("memory", help="Manage private project context").add_subparsers(
         dest="operation", required=True)
     memory.add_parser("init", help="Create missing memory sections without replacing notes")
@@ -983,13 +1196,13 @@ def parser():
     add.add_argument("text")
     discuss = sub.add_parser("council", help="Discuss a question without implementing changes").add_subparsers(
         dest="operation", required=True)
-    start = discuss.add_parser("start", help="Start four independent advisory tabs")
+    start = discuss.add_parser("start", help="Start four independent advisers")
     start.add_argument("id")
     start.add_argument("topic")
     start.add_argument("--agent", choices=HOSTS, help="Use one provider for all four roles")
-    again = discuss.add_parser("continue", help="Retry missing reports after the relevant tabs close")
+    again = discuss.add_parser("continue", help="Retry missing reports after the relevant terminals close")
     again.add_argument("id")
-    again.add_argument("--checked", action="store_true", help="Verified no unrecorded council tab is active")
+    again.add_argument("--checked", action="store_true", help="Verified no unrecorded council terminal is active")
     discuss.add_parser("collect", help="Read all verified reports or the final proposal").add_argument("id")
     discuss.add_parser("conclude", help="Save the coordinator's proposal from stdin").add_argument("id")
     auto = sub.add_parser("auto", help="Open a coordinator in a new Rex tab")
@@ -999,6 +1212,7 @@ def parser():
     single.add_argument("id")
     single.add_argument("agent", choices=HOSTS)
     single.add_argument("goal")
+    single.add_argument("--files", nargs="+", metavar="PATH", help="Declare the worker's write paths")
     multi = sub.add_parser("parallel", help="Queue a JSON plan and start independent tasks")
     multi.add_argument("file", type=Path)
     for cmd in (single, multi):
@@ -1024,7 +1238,7 @@ def parser():
         cmd = sub.add_parser(action, help=purpose)
         cmd.add_argument("id")
         if action in ("resume", "review", "handoff"):
-            cmd.add_argument("--checked", action="store_true", help="Confirmed no unrecorded tab after an uncertain launch")
+            cmd.add_argument("--checked", action="store_true", help="Confirmed no unrecorded terminal after an uncertain launch")
         if action in ("resume", "handoff"):
             cmd.add_argument("--agent" if action == "resume" else "--to", dest="agent", choices=HOSTS)
             cmd.add_argument("--note", default="")
@@ -1032,6 +1246,12 @@ def parser():
             cmd.add_argument("--fresh", action="store_true", help="Use the existing checkout and notes only")
         if action == "handoff":
             cmd.add_argument("--cancel", action="store_true", help="Withdraw a pending transfer without closing tabs")
+    for cmd in (single, multi, queued, start, again, *(sub.choices[k] for k in ("resume", "handoff", "review"))):
+        placement = cmd.add_mutually_exclusive_group()
+        placement.add_argument("--background", dest="launch_mode", action="store_const", const="background",
+                               help="Run in a detached Rex terminal (default for new assignments)")
+        placement.add_argument("--tab", dest="launch_mode", action="store_const", const="tab",
+                               help="Use a visible tab instead")
     return p
 
 
@@ -1045,6 +1265,7 @@ def execute(args):
     if args.action == "chat":
         return chat(args.agent)
     project = Project()
+    project.launch_mode = getattr(args, "launch_mode", None)
     if args.action == "memory" and args.operation == "show":
         print(project.memory.context() or "No project memory yet.")
         return
@@ -1056,16 +1277,37 @@ def execute(args):
         return project.status(args.json, args.offline)
     if args.action == "agents":
         return project.agents(args.json, args.offline)
+    if args.action == "decide":
+        return project.decide(args)
     if args.action == "show":
         return project.show(args.id)
     if args.action == "board":
         return board(project)
+    if args.action == "monitor":
+        import monitor
+        if args.beside:
+            print(open_monitor(project.root, args.beside))
+            return
+        session = runtime.target(rex, session_id())
+        if args.json:
+            print(json.dumps(project.activity(session), indent=2))
+            return
+        return monitor.watch(project, session, rex_path(), FAILURES)
+    if args.action in ("attach", "detach", "logs", "stop"):
+        session = runtime.target(rex, session_id())
+        with project.locked(blocking=False):
+            print(controls.control(project, session, rex, args.action, args.target,
+                                   getattr(args, "anchor", None) or os.environ.get("REX_BLOCK"),
+                                   confirmed=getattr(args, "confirm", None)))
+        return
     if args.action in ("spawn", "run"):
         choice = {"reuse_from": args.reuse_from} if hasattr(args, "reuse_from") else {}
         if args.reason is not None:
             choice["reason"] = args.reason
     if args.action in ("parallel", "spawn"):
         if args.action == "spawn":
+            if args.files:
+                choice["files"] = args.files
             plan = {"tasks": [dict(id=args.id, agent=args.agent, goal=args.goal, **choice)]}
         else:
             path = args.file
