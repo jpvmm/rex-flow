@@ -163,11 +163,11 @@ def agent_command(agent, brief, notes=None):
         raise Error(f"{agent} is missing from PATH.")
     argv = [cli]
     mode = permission_mode()
+    # Claude prompts to trust each added directory, even in bypass mode.
+    # Codex can reject additional roots before a new worktree is trusted.
     if mode == "bypass":
         argv.append(BYPASS_FLAGS[agent])
-    # Codex can reject extra writable roots before showing the trust prompt
-    # for a new worktree. The brief already includes absolute report paths.
-    if notes and agent == "claude":
+    elif notes and agent == "claude":
         argv.extend(["--add-dir", str(notes)])
     argv.extend(["--", brief])
     return argv, mode

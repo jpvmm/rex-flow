@@ -45,6 +45,8 @@ The optional value `bypass` passes `--dangerously-skip-permissions` to Claude Co
 
 If an agent still asks for approval, check the affected conversation. In Codex, use `/permissions` to see or change the current preset. Rex Flow's `status --offline --json` reports `configured_permissions` for future launches and `requested_permissions` for recorded attempts. Older attempts may lack this field. Provider and host policies determine the effective permissions.
 
+Both CLIs can ask whether you trust a new repository before a session starts. This is separate from command approval. In bypass mode, Rex Flow sends the absolute paths for reports in the brief and omits the extra directory that would trigger a separate Claude Code trust prompt for every notes folder.
+
 ## Work through conversation
 
 Ask the coordinator in the language you use every day. The coordinator runs the commands and keeps project notes in English.

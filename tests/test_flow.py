@@ -189,6 +189,18 @@ class FlowTest(unittest.TestCase):
         self.assertIn("--dangerously-bypass-approvals-and-sandbox", self.tabs["pane-1"])
         self.assertEqual(pref.read_text(), "default")
 
+    def test_claude_notes_directory_is_added_only_in_default_mode(self):
+        notes = self.base / "separate notes"
+        notes.mkdir()
+        brief = f"Write the report to {notes / 'report.md'}"
+        command, _ = flow.agent_command("claude", brief, notes)
+        self.assertEqual(command, ["/bin/claude", "--add-dir", str(notes), "--", brief])
+        pref = Path.home() / ".config/rex/flow-permissions"
+        pref.parent.mkdir(parents=True)
+        pref.write_text("bypass")
+        command, _ = flow.agent_command("claude", brief, notes)
+        self.assertEqual(command, ["/bin/claude", "--dangerously-skip-permissions", "--", brief])
+
     def test_all_agent_launches_honor_user_bypass(self):
         pref = Path.home() / ".config/rex/flow-permissions"
         pref.parent.mkdir(parents=True)
@@ -215,14 +227,9 @@ class FlowTest(unittest.TestCase):
         self.cli("resume", "login")
         tabs.extend(self.tabs.values())
         self.assertEqual(len(tabs), 9)
-        for provider, flag, *extra, delimiter, prompt in tabs:
+        for provider, flag, delimiter, prompt in tabs:
             self.assertEqual(flag, flags[provider])
             self.assertEqual(delimiter, "--")
-            if provider == "/bin/claude":
-                self.assertEqual(extra[0], "--add-dir")
-                self.assertTrue(Path(extra[1]).is_dir())
-            else:
-                self.assertEqual(extra, [])
             self.assertTrue(prompt)
 
     @unittest.skipUnless(Path("/bin/zsh").exists(), "Rex on macOS runs zsh")
