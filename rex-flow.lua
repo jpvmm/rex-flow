@@ -18,24 +18,21 @@ local function open_tab(name, layout)
 end
 
 -- Rex Flow: start a conversation in the focused pane's project.
--- Pass the prompt as one argument so zsh preserves the literal skill name.
-local codex_welcome = "$rex-orchestrator Be my Rex coordinator for this conversation. Start by asking what I want to work on. Wait for my goal before taking action."
-
-local function coordinator_command(agent, prompt)
+local function coordinator_command(agent)
   return {
-    "zsh", "-ic", [[ exec "$1" -- "$2" ]], "rex-coordinator", agent, prompt,
+    "zsh", "-ic", [[ exec "$HOME/.local/bin/rex-flow" chat "$1" ]], "rex-coordinator", agent,
   }
 end
 
-local function coordinator_tab(ctx, agent, prompt)
-  open_tab("Rex · " .. agent, terminal(focused_cwd(ctx), coordinator_command(agent, prompt)))
+local function coordinator_tab(ctx, agent)
+  open_tab("Rex · " .. agent, terminal(focused_cwd(ctx), coordinator_command(agent)))
 end
 
 rex.action{
   name = "rex_flow_chat",
   title = "Rex: Talk to Codex",
   run = function(ctx, args)
-    coordinator_tab(ctx, "codex", codex_welcome)
+    coordinator_tab(ctx, "codex")
   end,
 }
 
@@ -43,7 +40,7 @@ rex.action{
   name = "rex_flow_claude",
   title = "Rex: Talk to Claude",
   run = function(ctx, args)
-    coordinator_tab(ctx, "claude", "Use the rex-orchestrator skill as my Rex coordinator for this conversation. Start by asking what I want to work on. Wait for my goal before taking action.")
+    coordinator_tab(ctx, "claude")
   end,
 }
 
@@ -52,6 +49,30 @@ rex.bind("ctrl+cmd+o", "rex_flow_chat")
 -- Start at home and browse until the user explicitly opens a session.
 local function folder_name(path)
   return path:match("([^/]+)$") or "Root"
+end
+
+local function create_session_folder(parent, display_parent)
+  local prompt = "Create folder in " .. display_parent
+  local previous = ""
+  while true do
+    local name = rex.ui.input{
+      title = prompt, placeholder = "Folder name", value = previous,
+      confirm = "Create and open session",
+    }
+    if name == nil then return nil end
+    if name:match("^%s*$") or name == "." or name == ".." or name:find("[/%c]") then
+      prompt = "Enter a single folder name in " .. display_parent
+    else
+      local path = (parent == "/" and "/" or parent .. "/") .. name
+      -- Pass the literal path to mkdir. Never reuse an existing directory.
+      local result, err = rex.exec{ "/bin/mkdir", path }
+      if not result then error(err, 0) end
+      if result.ok then return path end
+      prompt = result.stderr:gsub("%s+$", "")
+      if prompt == "" then prompt = "Could not create folder in " .. display_parent end
+    end
+    previous = name
+  end
 end
 
 local function pick_session_folder(title)
@@ -78,6 +99,7 @@ local function pick_session_folder(title)
     local items = {}
     if listing.ok then
       items[1] = { id = "open", title = "Open session here", subtitle = display_path(current), icon = "folder" }
+      items[2] = { id = "create", title = "Create new folder…", subtitle = display_path(current), icon = "folder" }
     end
     if current ~= "/" then
       local parent = current:match("^(.+)/[^/]+$") or "/"
@@ -98,7 +120,10 @@ local function pick_session_folder(title)
     }
     if not choice then return end
     if choice == "open" then return current end
-    if choice == "toggle" then
+    if choice == "create" then
+      local created = create_session_folder(current, display_path(current))
+      if created then return created end
+    elseif choice == "toggle" then
       hidden = not hidden
     else
       current = choice
@@ -109,7 +134,7 @@ end
 local function new_folder_session(with_codex)
   local dir = pick_session_folder(with_codex and "New Codex session" or "New terminal session")
   if not dir then return end
-  local command = with_codex and coordinator_command("codex", codex_welcome) or nil
+  local command = with_codex and coordinator_command("codex") or nil
   local name = folder_name(dir)
   local session, err = rex.call("session.create", {
     label = #name <= 128 and name or nil,

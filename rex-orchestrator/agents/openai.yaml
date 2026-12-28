@@ -1,4 +1,4 @@
 interface:
   display_name: "Rex Orchestrator"
-  short_description: "Coordinate Claude and Codex in Rex worktrees"
+  short_description: "Coordinate Rex tasks, memory, councils and handoffs"
   default_prompt: "Use $rex-orchestrator as my coordinator and ask what I want to work on."

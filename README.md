@@ -33,7 +33,53 @@ dofile(os.getenv("HOME") .. "/rex-flow/rex-flow.lua")
 | Ctrl+Cmd+N | Choose a folder and start a new Codex coordinator session |
 | Ctrl+Cmd+O | Open a Codex coordinator tab in the current directory |
 
-Choose a folder to go deeper or select **Open session here** to start. The command palette also offers **Rex: Talk to Claude** and **Rex Flow: Open Project Dashboard**. The Lua file uses the providers' existing permission settings.
+Choose a folder to go deeper or select **Open session here** to start. For a new project, choose **Create new folder…**, enter a name and press **Create and open session**. Both shortcuts start the session inside the new folder. Escape returns to the picker. Existing folders are never overwritten. This creates an empty directory, so initialize Git and make an initial commit before dispatching worktree tasks.
+
+The command palette also offers **Rex: Talk to Claude** and **Rex Flow: Open Project Dashboard**.
+
+### Agent permissions
+
+By default, Rex Flow uses each provider's configured permissions. Coordinators, workers, reviewers, council members and handoffs all read the local file `~/.config/rex/flow-permissions` at launch. Setup leaves this file alone. Use `rex-flow doctor` to check the current mode.
+
+The optional value `bypass` passes `--dangerously-skip-permissions` to Claude Code and `--dangerously-bypass-approvals-and-sandbox` to Codex. This allows agents to run commands without the usual approval prompts and disables the Codex sandbox. Use only in an independently isolated environment. Set the file to `default` or remove it to restore provider settings for future launches. Running tabs keep their existing permissions.
+
+If an agent still asks for approval, check the affected conversation. In Codex, use `/permissions` to see or change the current preset. Rex Flow's `status --offline --json` reports `configured_permissions` for future launches and `requested_permissions` for recorded attempts. Older attempts may lack this field. Provider and host policies determine the effective permissions.
+
+## Work through conversation
+
+Ask the coordinator in the language you use every day. The coordinator runs the commands and keeps project notes in English.
+
+### Project memory
+
+> Remember that we use Postgres for transactional writes. Add a load test to the backlog.
+
+The coordinator reads the project's notes before planning. It records confirmed facts and accepted decisions. Each worker and reviewer gets a fresh snapshot at launch. The first dispatch or explicit memory update creates `.rex/` in the original checkout. You can also initialize memory in a Git repository before the first commit.
+
+| Local file | Purpose |
+| --- | --- |
+| `.rex/project.md` | Goals, users and constraints |
+| `.rex/architecture.md` | Components, dependencies and data flow |
+| `.rex/decisions.md` | Accepted choices and rationale |
+| `.rex/conventions.md` | Coding conventions and verified checks |
+| `.rex/backlog.md` | Follow-ups and blockers |
+
+The generated `.rex/.gitignore` excludes only the managed notes, handoffs, proposals and itself. Keep secrets out of these files. Agents receive the notes as context. Running tabs retain their original snapshot. Reading status or memory and previewing tasks leave the project untouched.
+
+### Agent council
+
+> Ask the council whether to split the billing service. Give me one recommendation before writing any code.
+
+Four independent tabs inspect the same commit and memory in separate detached worktrees. Codex covers architecture and security. Claude challenges assumptions and looks for a simpler solution. You can request one provider for all roles. Each tab uses the selected Rex Flow permission mode and your provider usage allowance.
+
+The coordinator checks for four complete reports, verifies the checkouts and reconciles the findings into one proposal in `.rex/councils/<id>/proposal.md`. Ask “What did the council decide?” to retrieve it. A proposal stays separate from accepted decisions until you approve it. Council members are instructed to leave the code untouched. Git worktrees do not enforce read-only access.
+
+### Agent handoff
+
+> Pass the login task from Claude to Codex. Keep the changes and finish the failing test.
+
+The coordinator switches providers on the same Rex Flow task. The next agent gets the existing checkout, uncommitted changes, project memory, prior evidence, review feedback and next steps. The transfer record lives under `.rex/handoffs/<id>/`. It includes changed paths and worker reports. Private chat history stays with the original provider. The new work needs a fresh review before merging.
+
+If a previous tab is open, the request stays pending until that tab closes and the coordinator retries. Ask “Continue the handoff” after saving progress and exiting the old agent. You can also cancel a pending transfer. The coordinator never closes live tabs automatically.
 
 ## How work moves
 
@@ -43,6 +89,8 @@ Choose a folder to go deeper or select **Open session here** to start. The comma
 4. Tasks with dependencies wait until their prerequisites are merged. Ask the coordinator to launch the next wave. It never pushes or publishes changes as part of integration.
 
 The optional skills are `rex-auto`, `rex-spawn`, `rex-parallel`, `rex-status`, `rex-resume`, `rex-review` and `rex-merge`. For troubleshooting, run `~/.local/bin/rex-flow doctor` inside a Rex project terminal. Use `status --offline` if the Rex socket is unavailable. Inspect existing tabs before retrying a launch with an uncertain result.
+
+If a Codex task exits with an error, its tab shows the message until you press Return. The coordinator can also see the exit code in task or council status. Ask it to retry the same role after closing the failed tab. Codex receives report paths in the brief and may ask for permission to write notes outside the checkout when using provider defaults.
 
 ## Local data and tests
 

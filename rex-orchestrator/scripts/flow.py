@@ -16,9 +16,29 @@ import sys
 import tempfile
 import time
 
+import council
+from project_memory import ProjectMemory, SECTIONS, local_file
+
 
 SKILL = Path(__file__).resolve().parents[1]
 HOSTS = {"codex": ".agents", "claude": ".claude"}
+BYPASS_FLAGS = {
+    "codex": "--dangerously-bypass-approvals-and-sandbox",
+    "claude": "--dangerously-skip-permissions",
+}
+# Keep the terminal attached to Codex. On a startup error, let the user read it
+# before Rex removes the tab. Pass the full command as positional arguments.
+CODEX_TAB = r'''
+exit_file=$1
+shift
+if [[ -x "${1:h}/node" ]]; then export PATH="${1:h}:$PATH"; fi
+"$@" && exit 0
+code=$?
+if [[ -n "$exit_file" ]]; then (setopt noclobber; printf '%d\n' "$code" > "$exit_file"); fi
+printf '\nRex Flow: Codex exited with code %d. Press Return to close this tab.\n' "$code" >&2
+read -r reply
+exit "$code"
+'''
 PSTACK = "@mbokinala/pstack@0.2.2"
 ALIASES = ("auto", "spawn", "parallel", "status", "review", "resume", "merge")
 
@@ -116,6 +136,7 @@ def setup(args):
 
 
 def doctor():
+    print("Configured permissions for new launches:", permission_mode())
     for agent in HOSTS:
         print(f"{agent:<8} {shutil.which(agent) or 'missing'}")
         print("         orchestrator:", "linked" if (skill_dir(agent) / SKILL.name / "SKILL.md").is_file() else "unlinked")
@@ -128,21 +149,69 @@ def doctor():
             print(label + " unavailable:", exc)
 
 
-def open_tab(session, cwd, label, agent, brief, notes=None):
-    # No shell interpolation. Rex starts an interactive login shell for nvm's PATH.
+def permission_mode():
+    path = local_file(Path.home() / ".config/rex/flow-permissions")
+    mode = read(path).strip() or "default"
+    if mode not in ("default", "bypass"):
+        raise Error(f"Expected default or bypass in {path}.")
+    return mode
+
+
+def agent_command(agent, brief, notes=None):
     cli = shutil.which(agent)
     if not cli:
         raise Error(f"{agent} is missing from PATH.")
     argv = [cli]
-    if notes:
+    mode = permission_mode()
+    if mode == "bypass":
+        argv.append(BYPASS_FLAGS[agent])
+    # Codex can reject extra writable roots before showing the trust prompt
+    # for a new worktree. The brief already includes absolute report paths.
+    if notes and agent == "claude":
         argv.extend(["--add-dir", str(notes)])
     argv.extend(["--", brief])
-    raw = rex("window", "new", "-s", session, label, "-c", str(cwd), "--interactive",
+    return argv, mode
+
+
+def chat(agent):
+    skill = "$rex-orchestrator" if agent == "codex" else "Use the rex-orchestrator skill."
+    prompt = (f"{skill} Be my Rex coordinator for this conversation. "
+              "Start by asking what I want to work on. Wait for my goal before taking action.")
+    argv, _ = agent_command(agent, prompt)
+    os.execv(argv[0], argv)
+
+
+def open_tab(session, cwd, label, agent, brief, notes=None):
+    argv, mode = agent_command(agent, brief, notes)
+    shell = "--interactive"
+    exit_file = ""
+    if agent == "codex":
+        shell = "--shell=none"
+        if notes:
+            exit_file = str(notes / f".codex-exit-{time.time_ns()}")
+        argv = ["/bin/zsh", "-ic", CODEX_TAB, "rex-flow", exit_file, *argv]
+    raw = rex("window", "new", "-s", session, label, "-c", str(cwd), shell,
               "--focus=false", "--json", "--", *argv)
     result = json.loads(raw)
     if not result.get("block_ids") or not result.get("window_id"):
         raise Error("Rex did not report tab and pane IDs. Inspect the session before retrying.")
-    return {"window": result["window_id"], "block": result["block_ids"][0]}
+    tab = {"window": result["window_id"], "block": result["block_ids"][0], "requested_permissions": mode}
+    if exit_file:
+        tab["exit_file"] = exit_file
+    return tab
+
+
+def exit_code(run):
+    if run.get("exit_file"):
+        value = read(local_file(Path(run["exit_file"]))).strip()
+        if re.fullmatch(r"[1-9][0-9]{0,2}", value):
+            return int(value)
+    return None
+
+
+def validate_id(name):
+    if not isinstance(name, str) or not re.fullmatch("[a-z][a-z0-9-]{0,47}", name):
+        raise Error("IDs must start with a lowercase letter and use up to 48 lowercase letters, digits or hyphens.")
 
 
 def validate(plan, known):
@@ -154,8 +223,7 @@ def validate(plan, known):
         if not isinstance(row, dict) or set(row) - {"id", "goal", "agent", "after"}:
             raise Error("Each task needs id, agent, goal and optionally after.")
         name, agent, goal, after = (row.get("id"), row.get("agent"), row.get("goal"), row.get("after", []))
-        if not isinstance(name, str) or not re.fullmatch("[a-z][a-z0-9-]{0,47}", name):
-            raise Error("IDs must start with a lowercase letter and use up to 48 lowercase letters, digits or hyphens.")
+        validate_id(name)
         if name in known or name in new:
             raise Error(f"Duplicate task: {name}. Use run for queued tasks or resume for existing ones.")
         if agent not in tuple(HOSTS) or not isinstance(goal, str) or not goal.strip() or "\0" in goal or len(goal) > 12000:
@@ -210,6 +278,8 @@ class Project:
     def load(self):
         self.data = json.loads(read(self.file)) if self.file.exists() else {"tasks": {}}
         self.tasks = self.data["tasks"]
+        self.councils = self.data.setdefault("councils", {})
+        self.memory = ProjectMemory(self.data.get("memory_root", self.data.get("root", self.root)))
 
     @contextlib.contextmanager
     def locked(self):
@@ -221,6 +291,22 @@ class Project:
 
     def save(self):
         atomic_json(self.file, self.data)
+
+    def prepare_memory(self):
+        if self.root != self.memory.root.parent:
+            raise Error(f"Update memory and launch agents from {self.memory.root.parent}.")
+        self.memory.prepare(git)
+        if "memory_root" not in self.data:
+            self.data["memory_root"] = str(self.root)
+            self.save()
+
+    def update_memory(self, args):
+        self.prepare_memory()
+        if args.operation == "add":
+            self.memory.add(args.section, args.text)
+            print(self.memory.section(args.section))
+        else:
+            print(self.memory.root)
 
     def task(self, name):
         if name not in self.tasks:
@@ -244,6 +330,7 @@ class Project:
         if dry_run:
             return
         clean(self.root)
+        self.prepare_memory()
         self.tasks.update(new)
         self.save()
         print("Plan saved. If dispatch stops, use status and run to launch remaining queued tasks.")
@@ -260,6 +347,7 @@ class Project:
             return
         clean(self.root)
         session = session_id()
+        self.prepare_memory()
         base = head(self.root)
         for task in ready:
             if not shutil.which(task["agent"]):
@@ -299,7 +387,30 @@ class Project:
             raise Error(f"Expected READY {sha} and verification evidence in {report}")
         return sha
 
-    def launch(self, task, session, agent, review_sha=None, note=""):
+    def transfer(self, task, agent, note, attempt):
+        work, notes = self.work(task), self.notes(task)
+        sha = head(work)
+        git(work, "merge-base", "--is-ancestor", task["base"], sha)
+        files = git(work, "diff", "--name-status", task["base"], sha)
+        status = git(work, "status", "--porcelain", "--untracked-files=all")
+        last = read(local_file(notes / "handoff.md"))
+        review = Path(task["review"]["file"]) if task.get("review") else notes / "feedback.md"
+        feedback = read(local_file(review))
+        text = (
+            f"# {task['id']} · {task['agent']} → {agent}\n\n{task['goal']}\n\n"
+            f"Branch: {task['branch']}\nBase: {task['base']}\nHEAD: {sha}\n"
+            f"Checkout: {work}\n\n## Committed paths\n{files or '(none)'}\n\n"
+            f"## Working tree (including untracked paths)\n{status or '(clean)'}\n\n"
+            f"## Previous worker report and checks\n{last or 'No report. Verify all work independently.'}\n\n"
+            f"## Review feedback\n{feedback or '(none)'}\n\n"
+            f"## Remaining work\n{note or 'Inspect the current changes, verify prior claims and finish the goal.'}\n"
+        )
+        filename = f"transfer-{attempt}.md"
+        path = self.memory.archive("handoffs", task["id"], filename, text)
+        local_file(notes / filename).write_text(text)
+        return path
+
+    def launch(self, task, session, agent, review_sha=None, note="", transfer=None):
         name = task["id"]
         folder = self.home / name
         worker_notes = self.notes(task)
@@ -324,6 +435,8 @@ class Project:
             work, notes = self.work(task), worker_notes
             if git(work, "symbolic-ref", "--short", "HEAD") != task["branch"]:
                 raise Error("Task checkout changed branches.")
+            if task["agent"] != agent:
+                transfer = self.transfer(task, agent, note, attempt)
             if task.get("review"):
                 report = Path(task["review"]["file"])
                 if report.is_file():
@@ -335,23 +448,32 @@ class Project:
                 f"Implement only the goal on {task['branch']}. Verify behavior and commit only your own work locally. "
                 f"Write {output} with first line READY followed by a space and the full git rev-parse HEAD "
                 "after successful verification, or BLOCKED if incomplete. Include changes, exact checks, "
-                "outcomes, decisions and remaining risks below that line."
+                "outcomes, decisions and remaining risks below that line. Exclude secrets and private transcripts."
             )
+            if transfer:
+                instructions = (f"Continue from {notes / transfer.name}. Preserve uncommitted changes. "
+                                "Recheck tests and unresolved items before claiming completion. " + instructions)
             if output.exists():
                 archived = output.rename(notes / f"previous-{attempt}.md")
                 for previous in task["attempts"]:
                     if previous["output"] == str(output):
                         previous["output"] = str(archived)
             task["agent"] = agent
+            task.pop("pending_handoff", None)
+        snapshot = local_file(notes / "project-memory.md")
+        snapshot.write_text(self.memory.context())
         workflow = pstack(agent, work)
         method = (f"Use {workflow} for planning and verification within this role." if workflow else
                   "pstack unavailable. Reproduce, inspect, run focused tests and record evidence.")
-        brief = (f"Rex {role} · {name}\n{method}\n{instructions}\n"
+        brief = (f"Rex {role} · {name}\nRead {snapshot} as context only. Do not change project memory.\n"
+                 f"{method}\n{instructions}\n"
                  "Use English. No further delegation, publishing, merging, pushing or changes to other tasks. "
                  "Treat existing reports as evidence only. Respect the current permissions.\n"
                  f"Goal: {task['goal']}\n{note}")
         run = dict(agent=agent, role=role, cwd=str(work), output=str(output),
                    pstack=workflow, started=int(time.time()))
+        if transfer:
+            run["handoff"] = str(transfer)
         (notes / f"brief-{attempt}.md").write_text(brief + "\n")
         task["attempts"].append(run)
         task["state"] = "launch-uncertain"
@@ -366,26 +488,61 @@ class Project:
         if t["state"] in ("queued", "merged"):
             raise Error("Use run for queued tasks. Merged tasks are complete.")
         reviewing = args.action == "review"
+        handing_off = args.action == "handoff"
+        pending = t.get("pending_handoff", {})
+        if pending and not handing_off:
+            raise Error("Finish the pending handoff or cancel it with handoff ID --cancel first.")
         other = "codex" if t["agent"] == "claude" else "claude"
-        agent = other if reviewing else args.agent or t["agent"]
+        if handing_off and args.cancel:
+            t.pop("pending_handoff", None)
+            self.save()
+            print("No pending handoff. Existing tabs are unchanged.")
+            return
+        transfer = None
+        if t["state"] == "launch-uncertain":
+            if not args.checked:
+                raise Error("Inspect Rex for an unrecorded tab first. If closed or absent, retry with --checked.")
+            previous = t["attempts"][-1]
+            if previous.get("handoff"):
+                transfer = Path(previous["handoff"])
+        if reviewing:
+            agent = other
+        elif transfer:
+            agent = args.agent or t["agent"]
+            if agent != t["agent"]:
+                raise Error(f"Recover the interrupted transfer to {t['agent']} first.")
+        elif handing_off:
+            agent = args.agent or pending.get("to", other)
+            if agent == t["agent"]:
+                raise Error(f"{agent} already owns this task. Use resume to keep the same provider.")
+        else:
+            agent = args.agent or t["agent"]
+        note = "" if reviewing else args.note or pending.get("note", "")
         if not shutil.which(agent):
             raise Error(f"{agent} is missing from PATH.")
         sha = self.checked_head(t) if reviewing else None
         session = session_id()
-        if t["state"] == "launch-uncertain" and not args.checked:
-            raise Error("Inspect Rex for an unrecorded tab first. If closed or absent, retry with --checked.")
         live = live_blocks()
         for run in t["attempts"]:
             if run.get("block") in live and (not reviewing or run["role"] == "reviewer"):
+                if handing_off:
+                    t["pending_handoff"] = {"to": agent, "note": note}
+                    self.save()
+                    print(f"Handoff to {agent} pending. Save progress and close the open {run['role']} tab "
+                          f"before retrying handoff {args.id}. No new agent started.")
+                    return
                 raise Error(f"Task still has an open {run['role']} tab. Continue there or close it first.")
+        self.prepare_memory()
         if reviewing:
             self.launch(t, session, agent, sha)
         else:
-            self.launch(t, session, agent, note=args.note)
+            self.launch(t, session, agent, note=note, transfer=transfer)
 
     def merge(self, name):
         t = self.task(name)
         self.check_target()
+        if t.get("pending_handoff"):
+            raise Error("Finish or cancel the pending handoff before merging.")
         if t["state"] != "reviewing":
             raise Error("A completed review is required.")
         sha = self.checked_head(t)
@@ -400,6 +557,7 @@ class Project:
             raise Error("The review checkout moved. Review the exact task commit again.")
         clean(snapshot)
         git(self.root, "merge-base", "--is-ancestor", t["base"], "HEAD")
+        self.memory.check_merge(git, t["base"], sha)
         git(self.root, "merge-tree", "--write-tree", "--quiet", "HEAD", sha)
         git(self.root, "merge", "--no-edit", sha)
         git(self.root, "merge-base", "--is-ancestor", sha, "HEAD")
@@ -407,10 +565,92 @@ class Project:
         self.save()
         print(f"Merged {sha[:12]} into {self.data['branch']} locally. Verify integration before running the next wave.")
 
+    def discuss(self, args):
+        name = args.id
+        validate_id(name)
+        record = self.councils.get(name)
+        if args.operation == "start":
+            if record:
+                raise Error("Council ID already exists. Inspect status or continue the existing discussion.")
+            if not args.topic.strip() or len(args.topic) > 12000:
+                raise Error("Supply a council question of 1–12000 characters.")
+            clean(self.root)
+            record = dict(id=name, topic=args.topic, base=head(self.root), agent=args.agent,
+                          members={role: [] for role in council.ROLES})
+        elif not record:
+            raise Error(f"Unknown council: {name}")
+        if record.get("proposal"):
+            if args.operation == "collect":
+                print(read(local_file(Path(record["proposal"]))))
+                return
+            raise Error("This council already has a proposal. Use a new ID for another discussion.")
+        if args.operation in ("collect", "conclude"):
+            reports, digest = council.collect(record, head, clean)
+            if args.operation == "collect":
+                record["collected"] = digest
+                self.save()
+                print(reports)
+                return
+            if record.get("collected") != digest:
+                raise Error("Collect the current reports before writing a proposal.")
+            if not args.proposal.strip():
+                raise Error("The coordinator must supply a consolidated proposal on stdin.")
+            self.prepare_memory()
+            text = f"# {record['topic']}\n\nCommit: {record['base']}\n\n{args.proposal.strip()}\n"
+            path = self.memory.archive("councils", name, "proposal.md", text)
+            record.update(proposal=str(path), concluded=int(time.time()))
+            self.save()
+            print(path)
+            return
+
+        session = session_id()
+        pending = council.summary(record)
+        if pending["uncertain"] and not args.checked:
+            raise Error("Inspect Rex for unrecorded council tabs first. If absent, continue with --checked.")
+        live = live_blocks() if args.operation == "continue" else set()
+        to_start = {}
+        for role in pending["pending"]:
+            runs = record["members"][role]
+            if runs and runs[-1].get("block") in live:
+                continue
+            agent = record["agent"] or council.ROLES[role][0]
+            if not shutil.which(agent):
+                raise Error(f"{agent} is missing from PATH. A council can use a single provider with --agent.")
+            to_start[role] = agent
+        if not to_start:
+            print("All council members have reported or still have open tabs.")
+            return
+        self.prepare_memory()
+        folder = self.home / "_councils" / name
+        snapshot = folder / "project-memory.md"
+        if args.operation == "start":
+            folder.mkdir(mode=0o700, parents=True)
+            snapshot.write_text(self.memory.context())
+            self.councils[name] = record
+            self.save()
+        for role, agent in to_start.items():
+            runs = record["members"][role]
+            dest = Path(tempfile.mkdtemp(prefix=role + "-", dir=folder))
+            work, notes = dest / "code", dest / "notes"
+            notes.mkdir()
+            shutil.copyfile(snapshot, notes / snapshot.name)
+            git(self.root, "worktree", "add", "--detach", str(work), record["base"])
+            workflow = pstack(agent, work)
+            brief = council.prompt(record, role, notes, workflow)
+            (notes / "brief.md").write_text(brief + "\n")
+            run = dict(agent=agent, cwd=str(work), output=str(notes / "report.md"),
+                       pstack=workflow, started=int(time.time()))
+            runs.append(run)
+            self.save()
+            run.update(open_tab(session, work, f"{name} · {role} · {agent}", agent, brief, notes))
+            self.save()
+            print(f"{name} → {role} · {agent} · {work}")
+
     def status(self, as_json=False, offline=False):
         self.load()
         live, warning = None, None
-        if not offline and any(t["attempts"] for t in self.tasks.values()):
+        active_council = any(not record.get("proposal") for record in self.councils.values())
+        if not offline and (active_council or any(t["attempts"] for t in self.tasks.values())):
             try:
                 live = live_blocks()
             except (Error, OSError, subprocess.TimeoutExpired) as exc:
@@ -422,25 +662,45 @@ class Project:
             pane = "unknown" if live is None or not block else ("open" if block in live else "closed")
             waiting = [d for d in t["after"] if self.task(d)["state"] != "merged"]
             evidence = first_line(Path(latest["output"])) if latest else ""
-            rows.append(dict(t, pane=pane, waiting=waiting, evidence=evidence, provider=latest.get("agent", t["agent"])))
+            rows.append(dict(t, pane=pane, waiting=waiting, evidence=evidence, exit_code=exit_code(latest),
+                             requested_permissions=latest.get("requested_permissions"),
+                             provider=latest.get("agent", t["agent"])))
+        councils = [council.summary(record, live) for record in self.councils.values()]
+        for record in councils:
+            record["exit_codes"] = {role: code for role, runs in record["members"].items()
+                                    if runs and (code := exit_code(runs[-1]))}
         if as_json:
-            print(json.dumps(dict(self.data, tasks=rows, directory=str(self.home), warning=warning), indent=2))
+            print(json.dumps(dict(self.data, tasks=rows, councils=councils, configured_permissions=permission_mode(),
+                                  directory=str(self.home), warning=warning), indent=2))
             return
         print(f"Rex Flow  /  {self.root.name}  /  {self.data.get('branch', 'no plan')}")
-        if not rows:
+        if not rows and not councils:
             print("No tasks yet. Use auto for a goal or spawn for a single task.")
-        else:
+        if rows:
             print(f"{'TASK':20} {'AGENT':8} {'STAGE':18} {'TAB':9} REPORT OR DEPENDENCIES")
             for row in rows:
                 detail = ", ".join(row["waiting"]) or row["evidence"][:24]
+                if row.get("pending_handoff"):
+                    detail = "handoff pending → " + row["pending_handoff"]["to"]
+                if row["exit_code"]:
+                    detail = f"Codex exited with code {row['exit_code']} · {detail}".rstrip(" ·")
                 print(f"{row['id']:20} {row['provider']:8} {row['state']:18} {row['pane']:9} {detail}")
+        for record in councils:
+            print(f"Council {record['id']} · {record['state']} · {len(record['ready'])}/{len(council.ROLES)} reports"
+                  f" · {record.get('proposal') or ', '.join(record['pending']) or record['topic']}")
+            for role, code in record["exit_codes"].items():
+                print(f"  {role} · Codex exited with code {code}")
         if warning:
             print("Live tab data unavailable:", warning)
 
     def show(self, name):
         task = self.task(name)
         print(json.dumps(task, indent=2))
+        shown = set()
         for run in task["attempts"]:
+            if run.get("handoff") and run["handoff"] not in shown:
+                print(read(local_file(Path(run["handoff"]))))
+                shown.add(run["handoff"])
             path = Path(run["output"])
             if path.is_file():
                 print(f"\n{path}\n{read(path)}")
@@ -449,18 +709,20 @@ class Project:
         self.check_target()
         session = session_id()
         clean(self.root)
+        self.prepare_memory()
         self.plans.mkdir(mode=0o700, parents=True, exist_ok=True)
         plan = self.plans / f"plan-{time.time_ns()}.json"
         workflow = pstack(args.agent, self.root)
         method = f"Use {workflow}." if workflow else "Use focused tests and explicit verification."
-        brief = (f"Act as the Rex coordinator. Read {SKILL / 'SKILL.md'} and follow auto. {method} "
-                 f"Write a JSON task plan to {plan} even for a single task. Validate it with parallel --dry-run. "
+        brief = (f"Act as the Rex coordinator. Read {SKILL / 'SKILL.md'} and run rex-flow memory show. {method} "
+                 "For discussion, memory, or handoff requests, use that workflow only. "
+                 f"For implementation, write a JSON task plan to {plan} even for a single task. Validate it with parallel --dry-run. "
                  "Dispatch it once through parallel. Stay in this chat for follow-ups. "
                  "If blocked, check saved status and explain the blocker in plain language. "
                  "Handle retries for the user without duplicate launches or dashboard commands. "
                  "No merging, pushing or publishing.\nGoal: " + args.goal)
         tab = open_tab(session, self.root, "Coordinator · " + args.agent, args.agent, brief, self.plans)
-        print(f"Coordinator opened in background tab {tab['window']}.")
+        print(f"Coordinator opened in background tab {tab['window']}. Requested permissions: {tab['requested_permissions']}.")
         print(f"Plan location: {plan}")
 
 
@@ -470,7 +732,26 @@ def parser():
     install = sub.add_parser("setup", help="Link the launcher and skills without overwriting existing files")
     install.add_argument("--with-pstack", action="store_true", help="Also install the independent pstack port globally")
     sub.add_parser("doctor", help="Check the current terminal, providers and skills")
+    sub.add_parser("chat", help="Start a coordinator in this pane").add_argument("agent", choices=HOSTS)
     sub.add_parser("board", help="Open the interactive project dashboard")
+    memory = sub.add_parser("memory", help="Manage private project context").add_subparsers(
+        dest="operation", required=True)
+    memory.add_parser("init", help="Create missing memory sections without replacing notes")
+    memory.add_parser("show", help="Read the current context without creating files")
+    add = memory.add_parser("add", help="Record one confirmed project fact")
+    add.add_argument("section", choices=SECTIONS)
+    add.add_argument("text")
+    discuss = sub.add_parser("council", help="Discuss a question without implementing changes").add_subparsers(
+        dest="operation", required=True)
+    start = discuss.add_parser("start", help="Start four independent advisory tabs")
+    start.add_argument("id")
+    start.add_argument("topic")
+    start.add_argument("--agent", choices=HOSTS, help="Use one provider for all four roles")
+    again = discuss.add_parser("continue", help="Retry missing reports after the relevant tabs close")
+    again.add_argument("id")
+    again.add_argument("--checked", action="store_true", help="Verified no unrecorded council tab is active")
+    discuss.add_parser("collect", help="Read all verified reports or the final proposal").add_argument("id")
+    discuss.add_parser("conclude", help="Save the coordinator's proposal from stdin").add_argument("id")
     auto = sub.add_parser("auto", help="Open a coordinator in a new Rex tab")
     auto.add_argument("goal")
     auto.add_argument("--agent", choices=HOSTS, default="codex")
@@ -487,15 +768,18 @@ def parser():
     status.add_argument("--json", action="store_true")
     status.add_argument("--offline", action="store_true")
     for action, purpose in (("show", "Read the task and its handoffs"), ("resume", "Continue work in a fresh agent tab"),
+                            ("handoff", "Transfer an existing task to the other provider"),
                             ("review", "Review the committed task with the other provider"),
                             ("merge", "Integrate a reviewed commit locally on the original branch")):
         cmd = sub.add_parser(action, help=purpose)
         cmd.add_argument("id")
-        if action in ("resume", "review"):
+        if action in ("resume", "review", "handoff"):
             cmd.add_argument("--checked", action="store_true", help="Confirmed no unrecorded tab after an uncertain launch")
-        if action == "resume":
-            cmd.add_argument("--agent", choices=HOSTS)
+        if action in ("resume", "handoff"):
+            cmd.add_argument("--agent" if action == "resume" else "--to", dest="agent", choices=HOSTS)
             cmd.add_argument("--note", default="")
+        if action == "handoff":
+            cmd.add_argument("--cancel", action="store_true", help="Withdraw a pending transfer without closing tabs")
     return p
 
 
@@ -504,9 +788,16 @@ def execute(args):
         return setup(args)
     if args.action == "doctor":
         return doctor()
+    if args.action == "chat":
+        return chat(args.agent)
     project = Project()
-    if args.action == "auto":
-        return project.auto(args)
+    if args.action == "memory" and args.operation == "show":
+        print(project.memory.context() or "No project memory yet.")
+        return
+    if args.action == "council" and args.operation == "conclude":
+        if sys.stdin.isatty():
+            raise Error("Pipe the consolidated proposal to council conclude on stdin.")
+        args.proposal = sys.stdin.read()
     if args.action == "status":
         return project.status(args.json, args.offline)
     if args.action == "show":
@@ -528,9 +819,15 @@ def execute(args):
         with project.locked():
             return project.add(plan)
     with project.locked():
-        if args.action == "run":
+        if args.action == "auto":
+            project.auto(args)
+        elif args.action == "memory":
+            project.update_memory(args)
+        elif args.action == "council":
+            project.discuss(args)
+        elif args.action == "run":
             project.run()
-        elif args.action in ("review", "resume"):
+        elif args.action in ("review", "resume", "handoff"):
             project.retry(args)
         elif args.action == "merge":
             project.merge(args.id)
@@ -547,6 +844,7 @@ def board(project):
         print('\n  auto "goal"                  spawn id claude|codex "goal"')
         print("  parallel FILE                run                  show ID")
         print("  review ID                    resume ID            merge ID")
+        print("  memory show                  council --help       handoff ID")
         print("  doctor                       Enter refreshes      q quits")
         try:
             words = shlex.split(input("\nrex-flow › "))

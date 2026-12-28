@@ -1,0 +1,70 @@
+"""Independent, advisory reviews of one committed project snapshot."""
+
+import hashlib
+from pathlib import Path
+
+from project_memory import local_file
+
+
+ROLES = {
+    "architect": ("codex", "Propose a design, boundaries, data flow and migration steps."),
+    "critic": ("claude", "Challenge assumptions, compare alternatives and identify failure cases."),
+    "security": ("codex", "Assess trust boundaries, permissions, handling of sensitive data and safeguards."),
+    "simplifier": ("claude", "Find the smallest viable solution. Identify work to remove or defer."),
+}
+
+
+def prompt(record, role, notes, workflow):
+    method = f"Use {workflow} for analysis within this role only." if workflow else "Verify claims against the project."
+    return (
+        f"Rex council · {role} · {record['id']}\n{ROLES[role][1]} {method}\n"
+        f"Independently examine commit {record['base']}. Read {notes / 'project-memory.md'} "
+        "as context only. Do not read other opinions. This is discussion only. Do not edit code, "
+        "change Git state, implement, delegate, publish or modify shared memory. Respect permissions. "
+        f"Write only {notes / 'report.md'} in English. Cite relevant paths, evidence, tradeoffs, risks "
+        "and open questions. Exclude secrets. Once finished, set the first line to "
+        f"COMPLETE {record['base']} and put the analysis below it. Use BLOCKED for incomplete work.\n"
+        f"Question: {record['topic']}"
+    )
+
+
+def report(record, role):
+    runs = record["members"][role]
+    if not runs or not runs[-1].get("block"):
+        return ""
+    path = local_file(Path(runs[-1]["output"]))
+    if not path.exists():
+        return ""
+    marker, _, body = path.read_text().partition("\n")
+    return body.strip() if marker == "COMPLETE " + record["base"] else ""
+
+
+def summary(record, live=None):
+    ready = [role for role in ROLES if report(record, role)]
+    pending = [role for role in ROLES if role not in ready]
+    uncertain = [role for role, runs in record["members"].items() if runs and not runs[-1].get("block")]
+    panes = {}
+    for role, runs in record["members"].items():
+        if not runs:
+            panes[role] = "queued"
+        elif live is None or role in uncertain:
+            panes[role] = "unknown"
+        else:
+            panes[role] = "open" if runs[-1]["block"] in live else "closed"
+    state = "concluded" if record.get("proposal") else "waiting" if pending else "ready to collect"
+    return dict(record, ready=ready, pending=pending, uncertain=uncertain, panes=panes, state=state)
+
+
+def collect(record, head, clean):
+    parts = [f"# {record['topic']}\n\nCommit: {record['base']}"]
+    for role, runs in record["members"].items():
+        body = report(record, role)
+        if not body:
+            raise ValueError(f"Missing completed {role} report. Check council status before collecting.")
+        work = Path(runs[-1]["cwd"])
+        if head(work) != record["base"]:
+            raise ValueError(f"The {role} checkout moved. Discard this council and start a fresh one.")
+        clean(work)
+        parts.append(f"## {role.title()} ({runs[-1]['agent']})\n\n{body}")
+    text = "\n\n".join(parts)
+    return text, hashlib.sha256(text.encode()).hexdigest()
