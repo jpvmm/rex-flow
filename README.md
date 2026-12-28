@@ -38,6 +38,7 @@ dofile(os.getenv("HOME") .. "/rex-flow/rex-flow.lua")
 | Cmd+N | Replace the default New Session shortcut with a folder picker starting at home |
 | Ctrl+Cmd+N | Choose a folder and start a new Codex coordinator session |
 | Ctrl+Cmd+O | Open a Codex coordinator tab in the current directory |
+| Ctrl+Cmd+B | Show or reopen the Agents panel beside the focused terminal in a Git project |
 
 Choose a folder to go deeper or select **Open session here** to start. For a new project, choose **Create new folder…**, enter a name and press **Create and open session**. Both shortcuts start the session inside the new folder. Escape returns to the picker. Existing folders are never overwritten. This creates an empty directory, so initialize Git and make an initial commit before dispatching worktree tasks.
 
@@ -47,7 +48,7 @@ The command palette also offers **Rex: Talk to Claude** and **Rex Flow: Open Pro
 
 New coordinators opened with Rex Flow inside a Git checkout get an **Agents** split on the right. Workers, reviewers, handoffs and council members start in detached Rex terminals by default. They keep the same working directory, provider options and verification rules as a visible launch. Existing tabs stay where they are. Ask “Show my agents here” to add or reuse the monitor in an existing conversation.
 
-Focus the coordinator and press **Cmd+Shift+Enter** to hide or restore its side panel. Inside the monitor use the following keys.
+With the optional shortcuts installed, focus the coordinator and press **Ctrl+Cmd+B** or choose **Rex Flow: Show Agents** in the command palette. This reopens the panel after **Q** and restores the layout after zooming. **Cmd+Shift+Enter** only toggles zoom.
 
 | Key | Effect |
 |---|---|
@@ -60,7 +61,7 @@ Focus the coordinator and press **Cmd+Shift+Enter** to hide or restore its side 
 | H | Toggle history, including older completions |
 | Q | Close the monitor and leave the agents running |
 
-**Return focus to the monitor before pressing Esc.** Closing a worker pane ends its process. Hiding it keeps the process alive. A terminal may contain private material. Output is displayed on demand and excluded from the activity history.
+**Return focus to the monitor before pressing Esc.** To show the terminal again, select its **Background** row and press **Enter**. Press **H** first if the row is archived. A **Closed** row has no live terminal to show. Closing a worker pane ends its process. Hiding it keeps the process alive. A terminal may contain private material. Output is displayed on demand and excluded from the activity history.
 
 The panel scopes Rex Flow terminals to this project and Rex session. It also lists native Claude background sessions and Codex child threads from this checkout and known worktrees, including sessions started outside Rex. Native entries are read-only. The Claude adapter uses the restricted local agents CLI. The Codex adapter checks the local read-only thread index and bounded lifecycle records. Missing or incompatible provider metadata can limit discovery. An open conversation alone does not prove the agent is working.
 

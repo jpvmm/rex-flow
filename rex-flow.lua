@@ -46,6 +46,27 @@ rex.action{
 
 rex.bind("ctrl+cmd+o", "rex_flow_chat")
 
+rex.action{
+  name = "rex_flow_agents",
+  title = "Rex Flow: Show Agents",
+  run = function(ctx)
+    local cwd = focused_cwd(ctx)
+    if not cwd then error("Focus a terminal in the project first.", 0) end
+    local result, err = rex.exec{
+      "/bin/zsh", "-f", "-c", [[cd -- "$1" && exec "$HOME/.local/bin/rex-flow" monitor --beside "$2"]],
+      "rex-flow-agents", cwd, ctx.block_id,
+    }
+    if not result then error(err, 0) end
+    if not result.ok then error(result.stderr, 0) end
+    local restored, zoom_err = rex.call("session.zoom_block", {
+      session_id = ctx.session_id, block_id = ctx.block_id, zoom = false,
+    })
+    if not restored then error(zoom_err, 0) end
+  end,
+}
+
+rex.bind("ctrl+cmd+b", "rex_flow_agents")
+
 -- Start at home and browse until the user explicitly opens a session.
 local function folder_name(path)
   return path:match("([^/]+)$") or "Root"
