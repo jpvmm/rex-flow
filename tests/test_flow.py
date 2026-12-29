@@ -2744,3 +2744,41 @@ class FlowTest(unittest.TestCase):
         self.assertIn("already covers", self.cli("review", "api"))
         self.assertEqual(len(flow.Project().task("api")["attempts"]), 3)
         self.assertEqual(len(self.tabs), 3)
+
+    def test_exited_agent_with_a_busy_child_keeps_its_slot(self):
+        self.reviewed("api", "CHANGES")
+        reviewer = flow.Project().task("api")["attempts"][-1]
+        block, exit_file = reviewer["block"], Path(reviewer["exit_file"])
+        root = dict(app="claude", state="idle")
+        notes = flow.Project().home / "api/notes"
+        with patch.dict(os.environ, {"REX_FLOW_MAX_ACTIVE": "1"}), patch.object(flow, "FOLLOWUP_WAIT", 5):
+            for state in ("working", "blocked", "error", "unknown", None):
+                child = dict(app="claude", id="child-1", state=state)
+                self.status[block] = [root, child]
+                self.assertEqual(flow.Project().free_slots(), 0)
+                exit_file.write_text("0\n")
+                for rows in ([root, child], [dict(root, state="working"), child], [child]):
+                    self.status[block] = rows
+                    self.assertEqual(flow.Project().free_slots(), 0, rows)
+                    with self.assertRaisesRegex(flow.Error, "Concurrency limit reached.*Nothing was typed"):
+                        self.cli("followup", "api")
+                    with self.assertRaisesRegex(flow.Error, "blocks a new review: child child-1 is"):
+                        self.cli("review", "api", "--new")
+                exit_file.unlink()
+            exit_file.write_text("0\n")
+            for rows in ([root, dict(root)], [dict(root, id=0)], "unreadable"):
+                self.status[block] = rows
+                self.assertEqual(flow.Project().free_slots(), 0, rows)
+                with self.assertRaisesRegex(flow.Error, "Concurrency limit reached.*Nothing was typed"):
+                    self.cli("followup", "api")
+            self.assertEqual(self.typed, [])
+            self.assertNotIn("followups", flow.Project().task("api")["attempts"][0])
+            self.assertEqual([p.name for p in notes.glob("followup-*")], [])
+            self.assertEqual(len(self.tabs), 2)
+            for rows in ([dict(root, state="working")], [], [root, dict(app="claude", id="child-1", state="done")]):
+                self.status[block] = rows
+                self.assertEqual(flow.Project().free_slots(), 1, rows)
+            self.assertIn("received", self.cli("followup", "api"))
+            self.assertEqual([call[0] for call in self.typed], ["send", "send-key"])
+            self.assertIn("already delivered", self.cli("followup", "api"))
+            self.assertEqual(len(self.typed), 2)

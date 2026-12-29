@@ -172,7 +172,7 @@ def status_reading(rex, block, readings):
 
 
 def capacity(project, rex, active_blocks, errors, readings=None):
-    from inventory import activity, records
+    from inventory import activity, records, unsettled
     readings = {} if readings is None else readings
     available = limit()
     counted = set()
@@ -188,10 +188,13 @@ def capacity(project, rex, active_blocks, errors, readings=None):
         if block in counted or block not in active_blocks:
             continue
         counted.add(block)
-        if exit_status(run) is not None:
-            continue
         try:
             rows = records(status_reading(rex, block, readings))
+            if exit_status(run) is not None:
+                # The exited provider's own row is stale. A child that outlived it still works here.
+                if unsettled(rows, run["agent"], exited=True):
+                    available -= 1
+                continue
             state, _ = activity(rows, run["agent"])
             # A quiet agent with a busy child still occupies its terminal.
             if any(row.get("state") not in ("idle", "done") for row in rows):
