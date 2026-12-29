@@ -57,16 +57,7 @@ def api(rex, session, method, **fields):
 
 
 def blocks(rex, session):
-    response = api(rex, session, "session.list_blocks")
-    if not isinstance(response, dict) or "blocks" not in response:
-        raise ValueError("Rex did not return a block inventory.")
-    rows = response["blocks"]
-    if rows is None:
-        return {}
-    if not isinstance(rows, list) or any(not isinstance(b, dict) or not b.get("block_id")
-                                         or not b.get("placement") for b in rows):
-        raise ValueError("Incomplete Rex block inventory.")
-    return {b["block_id"]: b for b in rows}
+    return checks.block_rows(api(rex, session, "session.list_blocks"))
 
 
 def attempts(project):

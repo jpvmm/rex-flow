@@ -1893,7 +1893,10 @@ class FlowTest(unittest.TestCase):
                    (first, dict(whole, id="7")), (first, dict(whole, id=True)), (first, dict(whole, total="40000")),
                    (first, dict(whole, eof=1)), (first, dict(whole, data=[tail(16000)])),
                    (small, dict(id=7, data="›\n\n  71% context left", total=small["total"], eof=True))]
-        accepted = [(first, whole), (first, dict(whole, data="\ufffd" + tail(15999))),
+        observed = dict(content="older output", id=7, total=40000)
+        refused += [(dict(first, eof=True), whole), (dict(observed, id=0), whole), (dict(observed, id="7"), whole),
+                    (dict(observed, total=len("older output")), whole), (dict(observed, eof="false"), whole)]
+        accepted = [(first, whole), (observed, whole), (first, dict(whole, data="\ufffd" + tail(15999))),
                     (first, dict(whole, data="\ufffd" * 2 + tail(15998))),
                     (first, dict(whole, data="\ufffd" * 3 + tail(15997))), (first, dict(whole, data="─" + tail(15997))),
                     (first, dict(whole, data="\ufffd" + tail(15997))),
@@ -1914,7 +1917,7 @@ class FlowTest(unittest.TestCase):
                     self.assertEqual(requests, [dict(id=7, offset=max(0, reply["total"] - 16000), max_bytes=100000)])
                     self.settle()
                     continue
-                with self.assertRaisesRegex(flow.Error, "(do not agree|did not confirm the end|expired).*Nothing was typed"):
+                with self.assertRaisesRegex(flow.Error, "(do not prove|did not confirm the end|expired).*Nothing was typed"):
                     self.cli("followup", "api")
             self.assertEqual(self.typed, [])
             self.assertEqual([p.name for p in notes.glob("followup-*")], [])
@@ -2151,7 +2154,7 @@ class FlowTest(unittest.TestCase):
         partial = dict(content=ready, id=7, eof=False)
         failures = [(patch.object(Path, "open", no_note), "notes could not be prepared .PermissionError: denied"),
                     (patch.object(flow, "rex", side_effect=scan_fails), "could not be inspected .RuntimeError")]
-        failures += [(capture(dict(partial, **fields)), "capture fields that do not agree")
+        failures += [(capture(dict(partial, **fields)), "capture fields that do not prove")
                      for fields in (dict(total="40000"), dict(total=0), dict(total=-5), dict(total=True),
                                     dict(total=40000, id="7"), dict(total=40000, id=0), dict(total=40000, id=-7),
                                     dict(total=None), dict(total=40000.0))]
@@ -2276,7 +2279,11 @@ class FlowTest(unittest.TestCase):
                    dict(content=ready, total=size, eof=True, id=7), dict(content=ready, total=size, id=7),
                    dict(content=ready, total=str(size), eof=True), dict(content=ready, total=float(size), eof=True),
                    dict(content=ready, total=-1), dict(content=ready.encode().hex(), total=size, eof=True),
-                   dict(content=[ready], total=size, eof=True), dict(total=size, eof=True), None, [], "screen"]
+                   dict(content=[ready], total=size, eof=True), dict(total=size, eof=True), None, [], "screen",
+                   dict(content=ready), dict(content=ready, eof=True), dict(content=ready, total=size),
+                   dict(content=ready, id=None, total=None, eof=None), dict(content=ready, total=size, eof=None),
+                   dict(content=ready, total=None, eof=True), dict(content=ready, id=0, total=size, eof=True),
+                   dict(content=ready, id="", total=size, eof=True), dict(content=ready, total=True, eof=True)]
         with patch.dict(os.environ, {"REX_FLOW_MAX_ACTIVE": "1"}):
             for reply in replies:
                 def capture(*args):
@@ -2284,12 +2291,12 @@ class FlowTest(unittest.TestCase):
                         return json.dumps(reply)
                     return self.rex(*args)
                 with patch.object(flow, "rex", side_effect=capture), \
-                        self.assertRaisesRegex(flow.Error, "(do not agree|output unavailable).*Nothing was typed"):
+                        self.assertRaisesRegex(flow.Error, "(do not prove|output unavailable).*Nothing was typed"):
                     self.cli("followup", "api")
                 self.assertNotIn("followups", flow.Project().task("api")["attempts"][0])
                 self.assertEqual(flow.Project().free_slots(), 1)
             self.assertEqual(self.typed, [])
-            for reply in (dict(content=ready, total=size, eof=True), dict(content=ready), dict(content=ready, eof=True)):
+            for reply in (dict(content=ready, total=size, eof=True), dict(content=ready, total=size, eof=True, id=None)):
                 def capture(*args):
                     if args[4:5] == ("format",):
                         return json.dumps(reply)
@@ -2297,7 +2304,7 @@ class FlowTest(unittest.TestCase):
                 with patch.object(flow, "rex", side_effect=capture):
                     self.assertIn("received", self.cli("followup", "api", "--note", str(sorted(reply))))
                 self.settle()
-        self.assertEqual(len(self.typed), 6)
+        self.assertEqual(len(self.typed), 4)
 
     def test_malformed_status_never_counts_as_idle_or_as_receipt(self):
         self.reviewed("api", "CHANGES")
@@ -2456,3 +2463,94 @@ class FlowTest(unittest.TestCase):
                     self.cli("followup", "api")
                 self.assertEqual(len(self.typed), 2 * count)
                 self.cli("followup", "api", "--cancel")
+
+    def test_a_terminal_listed_twice_has_no_single_owner(self):
+        self.reviewed("api", "CHANGES")
+        transport = self.rex
+        state = dict(conflict=None)
+
+        def listing(*args):
+            reply = transport(*args)
+            if args[:2] == ("api", "call") and args[-2] == "session.list_blocks" and state["conflict"]:
+                rows = json.loads(reply)["blocks"]
+                extra = dict(block_id="pane-0", label="another agent", placement="placed")
+                reply = json.dumps(dict(blocks=[extra] + rows if state["conflict"] == "first" else rows + [extra]))
+            if args[0] == "send" and state.get("after"):
+                state["conflict"] = state["after"]
+            return reply
+        with patch.dict(os.environ, {"REX_FLOW_MAX_ACTIVE": "1"}), patch.object(flow, "rex", side_effect=listing):
+            for order in ("first", "last"):
+                state.update(conflict=order, after=None)
+                with self.assertRaisesRegex(flow.Error, "same terminal more than once.*Nothing was typed"):
+                    self.cli("followup", "api")
+            self.assertEqual(self.typed, [])
+            self.assertNotIn("followups", flow.Project().task("api")["attempts"][0])
+            self.assertEqual([p.name for p in (flow.Project().home / "api/notes").glob("followup-*")], [])
+            for count, order in enumerate(("first", "last"), 1):
+                state.update(conflict=None, after=order)
+                with self.assertRaisesRegex(flow.Error, "typed but Enter was not pressed, because .*same terminal "
+                                                        "more than once.*Nothing was resent"):
+                    self.cli("followup", "api")
+                self.assertEqual([call[0] for call in self.typed], ["send"] * count)
+                state.update(conflict=None, after=None)
+                self.assertEqual(flow.Project().task("api")["attempts"][0]["followups"][-1]["state"], "ambiguous")
+                self.assertEqual(flow.Project().free_slots(), 0)
+                with self.assertRaisesRegex(flow.Error, "no confirmed receipt"):
+                    self.cli("followup", "api")
+                self.cli("followup", "api", "--cancel")
+        for rows in ([dict(block_id=["pane-0"], placement="placed")], [dict(block_id=" ", placement="placed")],
+                     [dict(block_id="pane-0", placement=None)], [dict(block_id="pane-0", placement="placed", label=7)],
+                     [dict(block_id="pane-0", placement=["placed"])], ["pane-0"], "pane-0"):
+            with self.assertRaisesRegex(ValueError, "Incomplete Rex block inventory"):
+                flow.checks.block_rows(dict(blocks=rows))
+
+    def test_only_a_row_without_id_is_the_agent_root(self):
+        sha, _ = self.reviewed("api", "CHANGES")
+        self.anchor_visible = True
+        self.receives = False
+        reviewer = flow.Project().task("api")["attempts"][-1]["block"]
+        root = dict(state="idle", app="codex", effective_app="codex", owner=dict(pid=4006, name="codex"))
+        ambiguous = [0, "", " ", False, -1, 0.0]
+        transport = self.rex
+        with patch.dict(os.environ, {"REX_FLOW_MAX_ACTIVE": "1"}), patch.object(flow, "FOLLOWUP_WAIT", 0):
+            for ident in ambiguous:
+                self.status["pane-0"] = [dict(root, id=ident)]
+                self.assertEqual(flow.Project().free_slots(), 0)
+                with self.assertRaisesRegex(flow.Error, "Invalid Rex program status.*Nothing was typed"):
+                    self.cli("followup", "api")
+            for ident in (1, "task-1"):
+                self.status["pane-0"] = [dict(root, id=ident)]
+                with self.assertRaisesRegex(flow.Error, "no codex status record.*Nothing was typed"):
+                    self.cli("followup", "api")
+            self.assertEqual(self.typed, [])
+            self.status["pane-0"] = [dict(root)]
+            saved = self.status[reviewer]
+            for ident in ambiguous + [1, "task-1"]:
+                self.status[reviewer] = [dict(app="claude", id=ident, state="idle")]
+                with self.assertRaisesRegex(flow.Error, "No new agent started"):
+                    self.cli("review", "api", "--new")
+            self.status[reviewer] = saved
+            self.assertEqual(len(self.tabs), 2)
+            for count, ident in enumerate(ambiguous + [1, "task-1"], 1):
+                self.status["pane-0"] = [dict(root)]
+
+                def after_enter(*args):
+                    reply = transport(*args)
+                    if args[0] == "send-key":
+                        self.status["pane-0"] = [dict(app="codex", id=ident, state="working")]
+                    return reply
+                with patch.object(flow, "rex", side_effect=after_enter):
+                    with self.assertRaisesRegex(flow.Error, "unconfirmed: no status change was confirmed.*Shown below"
+                                                            ".*Nothing was resent"):
+                        self.cli("followup", "api")
+                self.assertEqual(flow.Project().task("api")["attempts"][0]["followups"][-1]["state"], "ambiguous")
+                self.status["pane-0"] = [dict(root)]
+                self.assertEqual(flow.Project().free_slots(), 0)
+                with self.assertRaisesRegex(flow.Error, "no confirmed receipt"):
+                    self.cli("followup", "api")
+                self.assertEqual(len(self.typed), 2 * count)
+                self.cli("followup", "api", "--cancel")
+        self.receives = True
+        for number, row in enumerate((dict(root), dict(root, id=None))):
+            self.status["pane-0"] = [row]
+            self.assertIn("received", self.cli("followup", "api", "--note", f"Root shape {number}."))

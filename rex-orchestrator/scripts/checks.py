@@ -28,11 +28,32 @@ def text_or_absent(row, *keys):
     return all(type(row.get(key)) in (str, type(None)) for key in keys)
 
 
+def block_rows(response):
+    """Terminals of a session by block ID. Each ID appears once, or the listing names no owner."""
+    if not isinstance(response, dict) or "blocks" not in response:
+        raise ValueError("Rex did not return a block inventory.")
+    rows = response["blocks"]
+    if rows is None:
+        return {}
+    if not isinstance(rows, list) or any(
+            not isinstance(b, dict) or type(b.get("block_id")) is not str or not b["block_id"].strip()
+            or type(b.get("placement")) is not str or not b["placement"] or not text_or_absent(b, "label")
+            for b in rows):
+        raise ValueError("Incomplete Rex block inventory.")
+    panes = {b["block_id"]: b for b in rows}
+    if len(panes) != len(rows):
+        raise ValueError("Rex listed the same terminal more than once.")
+    return panes
+
+
 def status_row(row):
-    """One program status row, including the owner object Rex attaches to it."""
+    """One program status row, including the owner object Rex attaches to it.
+
+    The agent's own row has no id (absent or null). A child has a nonempty text or positive
+    number. An empty or zero id is neither, so the whole reply is refused."""
     owner = row.get("owner") if isinstance(row, dict) else None
     return (isinstance(row, dict) and text_or_absent(row, "app", "effective_app", "state", "updated_at")
-            and (row.get("id") is None or type(row["id"]) is str or whole(row["id"]))
+            and (row.get("id") is None or (type(row["id"]) is str and bool(row["id"].strip())) or whole(row["id"], 1))
             and (owner is None or (isinstance(owner, dict) and text_or_absent(owner, "name")
                                    and (owner.get("pid") is None or whole(owner["pid"], 2)))))
 
@@ -74,17 +95,19 @@ def capture(reply):
     """Content of a format reply and whether it is the whole screen.
 
     Returns (content, None) for a whole screen and (content, (id, total)) when a tail must be
-    read. The length fields must agree with the content and with each other."""
+    read. Only the two replies Rex 1.0.1 was seen to send are accepted:
+    whole    content, total equal to its UTF-8 byte length, eof true, no id
+    partial  content, a positive id, total above the content length, eof absent or false
+    Missing fields prove nothing, so content alone is not a whole screen."""
     if not isinstance(reply, dict) or type(reply.get("content")) is not str:
         raise ValueError("Terminal output unavailable.")
     content, ident, total, eof = (reply.get(key) for key in ("content", "id", "total", "eof"))
     size = len(content.encode("utf-8"))
-    if (eof is None or type(eof) is bool) and (total is None or whole(total)):
-        if ident is None and eof is not False and total in (None, size):
-            return content, None
-        if whole(ident, 1) and eof is not True and whole(total, 1) and total > size:
-            return content, (ident, total)
-    raise ValueError("Rex returned screen capture fields that do not agree.")
+    if ident is None and eof is True and whole(total) and total == size:
+        return content, None
+    if whole(ident, 1) and eof in (None, False) and whole(total, 1) and total > size:
+        return content, (ident, total)
+    raise ValueError("Rex returned screen capture fields that do not prove where the screen ends.")
 
 
 def capture_tail(blob, ident, total, offset):
