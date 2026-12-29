@@ -1305,6 +1305,47 @@ class FlowTest(unittest.TestCase):
     def agent_row(self, name):
         return next(r for r in json.loads(self.cli("agents", "--json"))["agents"] if r["task"] == name)
 
+    def rewrite_on_recheck(self, sha, *, dispatch=False):
+        original = flow.Project.checked_head
+        checked = False
+
+        def recheck(project, task):
+            nonlocal checked
+            # The initial selection saw the approved bytes. Rewrite only at the consumer's recheck.
+            if checked and (not dispatch or "client" in project.tasks):
+                (project.notes(task) / "handoff.md").write_text(f"READY {sha}\nChanged evidence.")
+            checked = True
+            return original(project, task)
+
+        return patch.object(flow.Project, "checked_head", recheck)
+
+    def test_merge_refuses_same_commit_rewrite_during_final_check(self):
+        sha, _ = self.reviewed("api", "APPROVED")
+        before = flow.head(self.repo)
+        with self.rewrite_on_recheck(sha), self.assertRaisesRegex(flow.Error, "Handoff changed"):
+            self.cli("merge", "api")
+        self.assertEqual(flow.head(self.repo), before)
+        self.assertEqual(flow.Project().task("api")["state"], "reviewing")
+        self.assertFalse(self.agent_row("api")["available"])
+
+    def test_reuse_refuses_same_commit_rewrite_during_final_check(self):
+        sha, _ = self.reviewed("api", "APPROVED")
+        messages = io.StringIO()
+        with self.rewrite_on_recheck(sha, dispatch=True), contextlib.redirect_stderr(messages), \
+                self.assertRaisesRegex(flow.Error, "still queued"):
+            self.cli("spawn", "client", "codex", "Test", "--reuse-from", "api")
+        self.assertIn("Handoff changed", messages.getvalue())
+        project = flow.Project()
+        self.assertEqual(project.task("client")["state"], "queued")
+        self.assertFalse((project.home / "client").exists())
+        self.assertEqual(len(self.tabs), 2)
+        self.cli("review", "api")
+        Path(flow.Project().task("api")["review"]["file"]).write_text(f"APPROVED {sha}\nVerified again.")
+        self.settle()
+        self.cli("run")
+        self.assertIn("Changed evidence.", (project.home / "client/notes/continuity.md").read_text())
+        self.assertEqual(len(self.tabs), 4)
+
     def test_one_slot_review_loop_binds_evidence_and_keeps_every_terminal(self):
         with patch.dict(os.environ, {"REX_FLOW_MAX_ACTIVE": "1"}), patch.object(flow, "FOLLOWUP_WAIT", 5):
             first, report = self.reviewed("api", "CHANGES")

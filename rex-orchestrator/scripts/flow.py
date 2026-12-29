@@ -655,10 +655,12 @@ class Project:
         if data is None:
             data = self.handoff_bytes(task, sha)
         merged = task["state"] == "merged"
-        # The worker can commit between the selection of a commit and this read. The bytes above were
-        # read first, so an unchanged checkout here means they belonged to this commit.
-        if not merged and self.checked_head(task) != sha:
-            raise Error(f"Task {task['id']} moved to a new commit. Its handoff and review must cover it first.")
+        if not merged:
+            current, evidence = self.checked_head(task)
+            if current != sha:
+                raise Error(f"Task {task['id']} moved to a new commit. Its handoff and review must cover it first.")
+            if evidence != data:
+                raise Error(f"Handoff changed during verification. Run review {task['id']} for the new evidence.")
         if not merged and (task["state"] == "reviewing" or task.get("review") is not None):
             self.check_approval(task, sha, data)
         if merged and "handoff_sha256" in task:
@@ -688,12 +690,13 @@ class Project:
             try:
                 if task["state"] == "merged":
                     sha = task["merged"]
+                    evidence = None
                     git(self.root, "merge-base", "--is-ancestor", sha, "HEAD")
                     reason = "Merged into the current history."
                 else:
                     if not first_line(local_file(self.notes(task) / "handoff.md")).startswith("READY "):
                         continue
-                    sha = self.checked_head(task)
+                    sha, evidence = self.checked_head(task)
                     review = task.get("review")
                     if review is not None or task["state"] == "reviewing":
                         review, _ = self.review_record(task)
@@ -703,7 +706,7 @@ class Project:
                     git(self.root, "merge-base", "--is-ancestor", task["base"], "HEAD")
                     reason = ("Approved but unmerged." if review else "Ready, unreviewed and unmerged.") + \
                         " Reuse knowledge only. Queue code dependencies with after."
-                self.bound_report(task, sha)
+                self.bound_report(task, sha, evidence)
                 row["reviewed"] = task["state"] == "merged" or task.get("review") is not None
                 paths = git(self.root, "diff", "--name-only", "-z", task["base"], sha)
                 session = worker_context.conversation(worker, task["id"])
@@ -835,8 +838,7 @@ class Project:
         if sha == task["base"]:
             raise Error("Commit the task changes before review.")
         git(work, "merge-base", "--is-ancestor", task["base"], sha)
-        self.handoff_bytes(task, sha)
-        return sha
+        return sha, self.handoff_bytes(task, sha)
 
     def transfer(self, task, agent, note, attempt):
         work, notes = self.work(task), self.notes(task)
@@ -1032,8 +1034,7 @@ class Project:
         note = "" if reviewing else args.note or pending.get("note", "")
         if not shutil.which(agent):
             raise Error(f"{agent} is missing from PATH.")
-        sha = self.checked_head(t) if reviewing else None
-        evidence = self.handoff_bytes(t, sha) if reviewing else None
+        sha, evidence = self.checked_head(t) if reviewing else (None, None)
         session = session_id()
         live = live_blocks()
         if reviewing and self.review_exists(t, sha, evidence, live, args.new):
@@ -1354,8 +1355,7 @@ class Project:
             raise Error("Finish or cancel the pending handoff before merging.")
         if t["state"] != "reviewing":
             raise Error("A completed review is required.")
-        sha = self.checked_head(t)
-        evidence = self.handoff_bytes(t, sha)
+        sha, evidence = self.checked_head(t)
         self.bound_report(t, sha, evidence)
         clean(self.root)
         snapshot = Path(t["attempts"][-1]["cwd"])
