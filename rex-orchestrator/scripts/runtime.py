@@ -165,6 +165,11 @@ def capacity(project, rex, active_blocks, errors):
     counted = set()
     for _, _, run in attempts(project):
         block = run.get("block")
+        if reserved(run):
+            # Held whether or not the pane is still listed, until confirmed or withdrawn.
+            available -= 1
+            counted.add(block)
+            continue
         if not block and run.get("launch_id") and not run.get("checked_absent") and exit_status(run) is None:
             available -= 1
         if block in counted or block not in active_blocks:
@@ -178,6 +183,6 @@ def capacity(project, rex, active_blocks, errors):
         except errors:
             state = "unknown"
         if state not in ("idle", "done") or (
-                state == "idle" and time.time()-run["started"] < 15) or reserved(run):
+                state == "idle" and time.time()-run["started"] < 15):
             available -= 1
     return max(available, 0)

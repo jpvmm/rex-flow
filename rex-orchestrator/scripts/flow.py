@@ -57,7 +57,7 @@ ROUTING = (f"{REFRESH} Before a change or design decision, inspect rex-flow agen
            "Direct means do the work here without starting a worker. ")
 
 
-VERDICT = re.compile(rb"(APPROVED|CHANGES) ([0-9a-f]{40,64})")
+VERDICT = re.compile(r"(APPROVED|CHANGES) ([0-9a-f]{40,64})")
 FOLLOWUP_WAIT = 20
 FOLLOWUP_POLL = 0.5
 
@@ -468,15 +468,29 @@ def read_bytes(path):
     return path.read_bytes() if path.is_file() else b""
 
 
+def report_parts(data):
+    """Split report bytes into marker and body. The body counts only if it has visible text."""
+    try:
+        marker, _, body = data.decode("utf-8").partition("\n")
+    except UnicodeDecodeError:
+        return "", ""
+    return marker.strip(), body if any(c.isprintable() and not c.isspace() for c in body) else ""
+
+
 def verdict(path, sha=None, data=None):
     """Return APPROVED or CHANGES only for a complete report, optionally about one commit.
 
     Pass data to judge bytes already read, so the caller acts on what was validated."""
-    marker, _, body = (read_bytes(path) if data is None else data).partition(b"\n")
-    match = VERDICT.fullmatch(marker.strip())
-    if not match or not body.strip() or (sha and match[2].decode() != sha):
+    marker, body = report_parts(read_bytes(path) if data is None else data)
+    match = VERDICT.fullmatch(marker)
+    if not match or not body or (sha and match[2] != sha):
         return None
-    return match[1].decode()
+    return match[1]
+
+
+def legacy_hash(data):
+    """Hash the handoff as older merged records did: text as Python reads it, newlines normalized."""
+    return hashlib.sha256(io.TextIOWrapper(io.BytesIO(data)).read().encode()).hexdigest()
 
 
 def atomic_json(path, data):
@@ -600,8 +614,8 @@ class Project:
         """Read the worker report once. Digest, copy and quote these bytes, never a second read."""
         path = local_file(self.notes(task) / "handoff.md")
         data = path.read_bytes() if path.is_file() else b""
-        marker, _, body = data.partition(b"\n")
-        if marker.strip() != ("READY " + sha).encode() or not body.strip():
+        marker, body = report_parts(data)
+        if marker != "READY " + sha or not body:
             raise Error(f"Expected READY {sha} and verification evidence in {path}")
         return data
 
@@ -626,16 +640,13 @@ class Project:
         merged = task["state"] == "merged"
         if not merged and (task["state"] == "reviewing" or task.get("review")):
             self.check_approval(task, sha, data)
-        report = io.TextIOWrapper(io.BytesIO(data)).read()
         if merged and "handoff_sha256" in task:
             intact = task["handoff_sha256"] == hashlib.sha256(data).hexdigest()
         else:
-            # Older merged records hold only a hash of the text as Python reads it.
-            digest = hashlib.sha256(report.encode()).hexdigest()
-            intact = task.get("handoff_hash", digest) == digest
+            intact = task.get("handoff_hash", legacy_hash(data)) == legacy_hash(data)
         if not intact:
             raise Error("Handoff changed after merge.")
-        return report
+        return data.decode("utf-8")
 
     def workers(self, live=None):
         rows = []
@@ -778,7 +789,7 @@ class Project:
             task["state"] = "prepared"
             self.save()
             if source:
-                local_file(notes / "continuity.md").write_text(context)
+                local_file(notes / "continuity.md").write_bytes(context.encode("utf-8"))
             (notes / "task.md").write_text(f"# {name}\n\n{task['goal']}\n\nBase: {base}\n")
             self.launch(task, session, task["agent"], decision=choice,
                         parent_id=source["session_id"] if source else None)
@@ -1066,30 +1077,41 @@ class Project:
         except FAILURES as exc:
             return f"its status is unavailable ({exc})"
 
-    def worker_blocker(self, t, worker, session, before=None):
-        """Name why this pane is not the task's own provider waiting for input, with its process ID.
-
-        Runs before the slower checks, then again as the last step before typing. The second call
-        passes the first process ID and also reads the screen."""
-        block, work, agent = worker["block"], self.work(t), worker["agent"]
-        panes = runtime.blocks(rex, session)
-        pane = panes.get(block)
-        if not pane:
-            return f"terminal {block} is not in this session. Use resume {t['id']} if it closed", None
-        owners = [run for run in t["attempts"] if run["role"] == "worker" and run.get("block") in panes]
-        if (agent != t["agent"] or owners != [worker] or worker["cwd"] != str(work)
-                or block == os.environ.get("REX_BLOCK") or runtime.exit_status(worker) is not None
-                or (worker.get("label") and pane.get("label") != worker["label"])
-                or git(work, "symbolic-ref", "--short", "HEAD") != t["branch"]):
-            return f"it is not the single live {agent} owner of {work} on {t['branch']}", None
-        program = runtime.foreground(json.loads(rex("block", "call", "-b", block, "process")))
+    def process_blocker(self, t, worker, before=None):
+        """Name why the pane's foreground program is not this worker's provider process, with its ID."""
+        work, agent = self.work(t), worker["agent"]
+        if runtime.exit_status(worker) is not None:
+            return "its provider process exited", None
+        program = runtime.foreground(json.loads(rex("block", "call", "-b", worker["block"], "process")))
         cwd, pid = program.get("cwd"), program.get("pid")
         if (program.get("name") != agent or type(pid) is not int or not cwd
                 or Path(cwd).resolve() != work.resolve()):
             return (f"it runs {program.get('name') or 'an unknown program'} in {cwd or 'an unknown folder'}, "
                     f"expected an identified {agent} process in {work}"), None
         if before is not None and pid != before:
-            return "its foreground process changed during the checks", None
+            return "its foreground process is no longer the one that was verified", None
+        return None, pid
+
+    def worker_blocker(self, t, worker, session, caller, before=None):
+        """Name why this pane is not the task's own provider waiting for input, with its process ID.
+
+        Runs before the slower checks, then again as the last step before typing. The second call
+        passes the first process ID and also reads the screen."""
+        block, work, agent = worker["block"], self.work(t), worker["agent"]
+        if block == caller:
+            return "it is the terminal this command runs in", None
+        panes = runtime.blocks(rex, session)
+        pane = panes.get(block)
+        if not pane:
+            return f"terminal {block} is not in this session. Use resume {t['id']} if it closed", None
+        owners = [run for run in t["attempts"] if run["role"] == "worker" and run.get("block") in panes]
+        if (agent != t["agent"] or owners != [worker] or worker["cwd"] != str(work)
+                or (worker.get("label") and pane.get("label") != worker["label"])
+                or git(work, "symbolic-ref", "--short", "HEAD") != t["branch"]):
+            return f"it is not the single live {agent} owner of {work} on {t['branch']}", None
+        reason, pid = self.process_blocker(t, worker, before)
+        if reason:
+            return reason, None
         status = json.loads(rex("block", "call", "-b", block, "program_status"))
         reason = inventory.unsettled(inventory.records(status), agent)
         if not reason and time.time() - worker["started"] < 15:
@@ -1097,8 +1119,9 @@ class Project:
         if reason:
             return f"it is not verified idle at its prompt: {reason}", None
         if before is not None:
-            # Status can report idle over a draft, a suggestion or a dialog.
-            reason = inventory.prompt_problem(controls.output(rex, block), agent)
+            # Status can report idle over a draft, a suggestion or a dialog. Only a screen read that
+            # reaches the end can show the composer is the last thing on it.
+            reason = inventory.prompt_problem(controls.output(rex, block, to_end=True), agent)
             if reason:
                 return f"it does not show an empty input prompt: {reason}", None
         return None, pid
@@ -1109,7 +1132,7 @@ class Project:
             sent = self.send_followup(args)
         if not sent:
             return
-        block, agent, token = sent
+        block, agent, token, pid = sent
         # Other commands may run while the worker picks the message up. The reservation holds the slot.
         deadline = time.monotonic() + FOLLOWUP_WAIT
         while True:
@@ -1122,12 +1145,20 @@ class Project:
                 break
             time.sleep(FOLLOWUP_POLL)
         with self.locked():
-            worker = worker_context.last_worker(self.task(args.id))
-            record = worker["followups"][-1]
-            if record["id"] != token or record["state"] != "reserved":
+            t = self.task(args.id)
+            worker = next((run for run in t["attempts"] if (run.get("followups") or [{}])[-1].get("id") == token), None)
+            if not worker or worker["followups"][-1]["state"] != "reserved":
                 raise Error("The follow-up record changed while waiting. Check status before acting.")
+            record = worker["followups"][-1]
             if state not in ("working", "blocked"):
                 self.unconfirmed(args.id, worker, record, f"{agent} stayed {state} for {FOLLOWUP_WAIT} seconds")
+            # Work started by a replacement process says nothing about the worker that was verified.
+            try:
+                reason, _ = self.process_blocker(t, worker, pid)
+            except FAILURES as exc:
+                reason = f"its process could not be read ({exc})"
+            if reason:
+                self.unconfirmed(args.id, worker, record, f"after the input, {reason}")
             record.update(state="delivered", observed=state)
             self.save()
             print(f"{args.id} → follow-up {len(worker['followups'])} received. {agent} is {state}."
@@ -1154,17 +1185,19 @@ class Project:
             raise Error("This task has no worker attempt. Use run for queued tasks.")
         history = worker.get("followups", [])
         last = history[-1] if history else {}
-        open_request = last.get("state") in ("reserved", "ambiguous")
+        # A resume can leave the reservation on an earlier worker attempt.
+        held = [run for run in t["attempts"] if runtime.reserved(run)]
         if args.cancel:
-            if open_request:
-                last["state"] = "withdrawn"
+            for run in held:
+                run["followups"][-1]["state"] = "withdrawn"
+            if held:
                 self.save()
             print("No follow-up reservation is held. Nothing was typed or closed. Read the worker pane "
                   "to learn whether the earlier message arrived before sending another.")
             return None
-        if open_request:
-            raise Error(f"Follow-up {len(history)} to {name} has no confirmed receipt. Read worker block "
-                        f"{worker.get('block')} first (attach {worker.get('launch_id') or worker.get('block')}). "
+        if held:
+            raise Error(f"A follow-up to {name} has no confirmed receipt. Read worker block "
+                        f"{held[0].get('block')} first (attach {held[0].get('launch_id') or held[0].get('block')}). "
                         "Nothing is resent automatically. "
                         f"After checking, release it with followup {name} --cancel.")
         note = args.note.strip()
@@ -1188,8 +1221,12 @@ class Project:
         if not block or worker.get("rex_session", session) != session:
             raise Error(f"The {name} worker is recorded in session {worker.get('rex_session', 'unknown')}, "
                         "not this one. Nothing was typed.")
+        caller = os.environ.get("REX_BLOCK") or json.loads(rex("whoami", "--json")).get("block_id")
+        if not caller:
+            raise Error("Rex did not identify the calling terminal, so it cannot be told apart from the "
+                        "worker. Run this from the coordinator pane. Nothing was typed.")
         refusal = f"The {name} worker in block {block} cannot take a follow-up: %s. Nothing was typed."
-        reason, pid = self.worker_blocker(t, worker, session)
+        reason, pid = self.worker_blocker(t, worker, session, caller)
         if reason:
             raise Error(refusal % reason)
         if not self.free_slots():
@@ -1214,7 +1251,7 @@ class Project:
         self.save()
         # The capacity scan and the writes above took time. Check everything again, right before typing.
         try:
-            reason, _ = self.worker_blocker(t, worker, session, pid)
+            reason, _ = self.worker_blocker(t, worker, session, caller, pid)
         except FAILURES as exc:
             reason = f"it could not be inspected ({exc})"
         if reason:
@@ -1228,7 +1265,7 @@ class Project:
             rex("send-key", "-b", block, "enter")
         except FAILURES as exc:
             self.unconfirmed(name, worker, record, f"Rex did not confirm the input ({exc})")
-        return block, worker["agent"], record["id"]
+        return block, worker["agent"], record["id"], pid
 
     def merge(self, name):
         t = self.task(name)
@@ -1239,14 +1276,14 @@ class Project:
             raise Error("A completed review is required.")
         sha = self.checked_head(t)
         evidence = self.handoff_bytes(t, sha)
-        report = self.bound_report(t, sha, evidence)
+        self.bound_report(t, sha, evidence)
         clean(self.root)
         snapshot = Path(t["attempts"][-1]["cwd"])
         if head(snapshot) != sha:
             raise Error("The review checkout moved. Review the exact task commit again.")
         clean(snapshot)
         git(self.root, "merge-base", "--is-ancestor", t["base"], "HEAD")
-        digest = hashlib.sha256(report.encode()).hexdigest()
+        digest = legacy_hash(evidence)
         self.memory.check_merge(git, t["base"], sha)
         git(self.root, "merge-tree", "--write-tree", "--quiet", "HEAD", sha)
         git(self.root, "merge", "--no-edit", sha)

@@ -1500,7 +1500,7 @@ class FlowTest(unittest.TestCase):
         self.background["pane-0"]["label"] = label
         with patch.dict(os.environ, {"REX_BLOCK": "pane-0"}), \
                 patch.object(flow, "session_id", return_value="original-pane"):
-            refused("not the single live codex owner")
+            refused("it is the terminal this command runs in")
         argv = self.tabs.pop("pane-0")
         refused("not in this session")
         self.tabs = {"pane-0": argv, **self.tabs}
@@ -1746,9 +1746,9 @@ class FlowTest(unittest.TestCase):
 
         def elsewhere():
             self.processes["pane-0"] = dict(foreground=dict(name="codex", cwd=str(self.repo), pid=4006))
-        for change, reason in ((shell, "runs zsh"), (restarted, "foreground process changed during the checks"),
+        for change, reason in ((shell, "runs zsh"), (restarted, "no longer the one that was verified"),
                                (elsewhere, "expected an identified codex process"),
-                               (lambda: exit_file.write_text("0\n"), "not the single live codex owner"),
+                               (lambda: exit_file.write_text("0\n"), "provider process exited"),
                                (lambda: self.tabs.pop("pane-0"), "not in this session")):
             tabs = dict(self.tabs)
 
@@ -1817,3 +1817,149 @@ class FlowTest(unittest.TestCase):
             self.settle()
             self.assertTrue(self.agent_row("api")["available"])
         self.cli("merge", "api")
+
+    def test_follow_up_never_targets_the_terminal_that_runs_it(self):
+        self.reviewed("api", "CHANGES")
+        for location, reason in (('{"block_id":"pane-0","session_id":"original-pane"}', "terminal this command runs in"),
+                                 ('{"session_id":"original-pane"}', "did not identify the calling terminal"),
+                                 ('{}', "did not identify the calling terminal")):
+            def located(*args):
+                if args[0] == "whoami":
+                    return location
+                if args[:2] == ("session", "inspect"):
+                    return '{"session_id":"original-pane"}'
+                return self.rex(*args)
+            with patch.dict(os.environ, {"REX_BLOCK": "", "REX_SESSION": ""}), \
+                    patch.object(flow, "session_id", return_value="original-pane"), \
+                    patch.object(flow, "rex", side_effect=located), \
+                    self.assertRaisesRegex(flow.Error, reason + ".*Nothing was typed"):
+                self.cli("followup", "api")
+        self.assertEqual(self.typed, [])
+        self.assertNotIn("followups", flow.Project().task("api")["attempts"][0])
+
+    def test_follow_up_needs_a_screen_capture_that_reaches_the_end(self):
+        self.reviewed("api", "CHANGES")
+        ready = "• Done.\n\n›\n\n  71% context left"
+        tail = dict(id=7, data=ready, total=40000, eof=True)
+        accepted = (dict(content="older output", id=7, total=40000, eof=False), tail)
+        for first, blob in ((dict(content=ready, eof=False), None),
+                            (dict(content=ready, id=7), None),
+                            (dict(content=ready, id=7, total=40000, eof=False), dict(tail, eof=False)),
+                            (dict(content=ready, id=7, total=40000, eof=False), dict(tail, id=8)),
+                            (dict(content=ready, id=7, total=40000, eof=False), dict(tail, total=50000)),
+                            (dict(content=ready, id=7, total=40000, eof=False), dict(id=7, total=40000, eof=True)),
+                            accepted):
+            def capture(*args):
+                if args[4:5] == ("format",):
+                    return json.dumps(first)
+                if args[4:5] == ("blob_read",):
+                    self.assertEqual(json.loads(args[5])["id"], 7)
+                    return json.dumps(blob)
+                return self.rex(*args)
+            with patch.object(flow, "rex", side_effect=capture), patch.object(flow, "FOLLOWUP_WAIT", 0):
+                if (first, blob) == accepted:
+                    self.assertIn("received", self.cli("followup", "api"))
+                    break
+                with self.assertRaisesRegex(flow.Error, "(did not confirm the end|expired).*Nothing was typed"):
+                    self.cli("followup", "api")
+            self.assertEqual(self.typed, [])
+            self.assertNotIn("followups", flow.Project().task("api")["attempts"][0])
+            self.assertEqual(flow.Project().free_slots(), 16)
+        self.assertEqual(len(self.typed), 2)
+
+    def test_work_by_a_replacement_process_does_not_confirm_receipt(self):
+        self.reviewed("api", "CHANGES")
+        project = flow.Project()
+        work, exit_file = str(project.home / "api/code"), Path(project.task("api")["attempts"][0]["exit_file"])
+        transport = self.rex
+        for change, reason in (
+                (lambda: self.processes.update({"pane-0": dict(foreground=dict(name="codex", cwd=work, pid=9000))}),
+                 "no longer the one that was verified"),
+                (lambda: self.processes.update({"pane-0": dict(foreground=dict(name="zsh", cwd=work, pid=4006))}),
+                 "it runs zsh"),
+                (lambda: exit_file.write_text("0\n"), "provider process exited")):
+            def on_enter(*args):
+                reply = transport(*args)
+                if args[0] == "send-key":
+                    change()
+                return reply
+            with patch.dict(os.environ, {"REX_FLOW_MAX_ACTIVE": "1"}), patch.object(flow, "FOLLOWUP_WAIT", 0), \
+                    patch.object(flow, "rex", side_effect=on_enter):
+                with self.assertRaisesRegex(flow.Error, "unconfirmed: after the input, .*" + reason + ".*Nothing was resent"):
+                    self.cli("followup", "api")
+                self.assertEqual(flow.Project().task("api")["attempts"][0]["followups"][-1]["state"], "ambiguous")
+                self.assertEqual(flow.Project().free_slots(), 0)
+                self.processes.pop("pane-0", None)
+                if exit_file.exists():
+                    exit_file.unlink()
+                self.cli("followup", "api", "--cancel")
+                self.settle()
+        self.assertEqual(len(self.typed), 6)
+
+    def test_reports_need_visible_decodable_text_below_the_marker(self):
+        sha, report = self.reviewed("api", "APPROVED")
+        project = flow.Project()
+        handoff = project.home / "api/notes/handoff.md"
+        original = handoff.read_bytes()
+        target = flow.head(self.repo)
+        blank = (b"\xc2\xa0\n", "\u200b\u2003\n".encode(), b"\xe3\x80\x80", b" \t\r\n", b"\xff\xfe text\n", b"")
+        for body in blank:
+            report.write_bytes(f"APPROVED {sha}\n".encode() + body)
+            row = self.agent_row("api")
+            self.assertFalse(row["available"])
+            with self.assertRaisesRegex(flow.Error, "Missing, negative or stale review"):
+                self.cli("merge", "api")
+            with self.assertRaisesRegex(flow.Error, "nothing to send"):
+                self.cli("followup", "api")
+            with self.assertRaisesRegex(flow.Error, "Review attempt 2 .*verdict is missing or incomplete"):
+                self.cli("review", "api", "--new")
+        report.write_bytes(f"APPROVED {sha}\nVerified.".encode())
+        for body in blank:
+            handoff.write_bytes(f"READY {sha}\n".encode() + body)
+            for words in (("merge", "api"), ("review", "api")):
+                with self.assertRaisesRegex(flow.Error, "Expected READY"):
+                    self.cli(*words)
+            self.assertFalse(self.agent_row("api")["available"])
+        self.assertEqual(flow.head(self.repo), target)
+        self.assertEqual(len(self.tabs), 2)
+        handoff.write_bytes(original)
+        self.cli("merge", "api")
+
+    def test_reused_handoff_reaches_the_next_worker_byte_for_byte(self):
+        self.cli("spawn", "api", "codex", "Add endpoint")
+        project = flow.Project()
+        sha = self.commit(project.home / "api/code", "api.py", "v1")
+        evidence = f"READY {sha}\r\nPassed checks.\r\n\r\nNaïve café \u2713\r\n".encode()
+        (project.home / "api/notes/handoff.md").write_bytes(evidence)
+        self.settle()
+        self.cli("review", "api")
+        Path(flow.Project().task("api")["review"]["file"]).write_text(f"APPROVED {sha}\nVerified.")
+        self.cli("spawn", "client", "codex", "Follow up", "--reuse-from", "api")
+        context = (project.home / "client/notes/continuity.md").read_bytes()
+        self.assertTrue(context.endswith(b"## Worker handoff\n" + evidence))
+        self.cli("merge", "api")
+        self.cli("spawn", "later", "codex", "Another", "--reuse-from", "api")
+        self.assertTrue((project.home / "later/notes/continuity.md").read_bytes().endswith(evidence))
+
+    def test_unresolved_follow_up_holds_its_slot_after_the_pane_disappears(self):
+        self.cli("spawn", "api", "claude", "Add endpoint")
+        self.settle()
+        self.receives = False
+        with patch.dict(os.environ, {"REX_FLOW_MAX_ACTIVE": "2"}), patch.object(flow, "FOLLOWUP_WAIT", 0):
+            with self.assertRaisesRegex(flow.Error, "unconfirmed"):
+                self.cli("followup", "api", "--note", "Cover empty input.")
+            self.assertEqual(flow.Project().free_slots(), 1)
+            self.tabs.pop("pane-0")
+            self.assertEqual(flow.Project().free_slots(), 1)
+            Path(flow.Project().task("api")["attempts"][0]["exit_file"]).write_text("0\n")
+            self.assertEqual(flow.Project().free_slots(), 1)
+            self.cli("resume", "api")
+            self.assertEqual(len(flow.Project().task("api")["attempts"]), 2)
+            self.settle()
+            self.assertEqual(flow.Project().free_slots(), 1)
+            with self.assertRaisesRegex(flow.Error, "no confirmed receipt. Read worker block pane-0"):
+                self.cli("followup", "api", "--note", "Another.")
+            self.assertIn("Nothing was typed or closed", self.cli("followup", "api", "--cancel"))
+            self.assertEqual(flow.Project().free_slots(), 2)
+        self.assertEqual(len(self.typed), 2)
+        self.assertEqual(flow.Project().task("api")["attempts"][0]["followups"][-1]["state"], "withdrawn")
