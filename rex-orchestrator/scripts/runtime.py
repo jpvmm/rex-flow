@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
+import checks
 from project_memory import local_file
 
 # No read after failure: nobody may be looking at this terminal.
@@ -56,16 +57,7 @@ def api(rex, session, method, **fields):
 
 
 def blocks(rex, session):
-    response = api(rex, session, "session.list_blocks")
-    if not isinstance(response, dict) or "blocks" not in response:
-        raise ValueError("Rex did not return a block inventory.")
-    rows = response["blocks"]
-    if rows is None:
-        return {}
-    if not isinstance(rows, list) or any(not isinstance(b, dict) or not b.get("block_id")
-                                         or not b.get("placement") for b in rows):
-        raise ValueError("Incomplete Rex block inventory.")
-    return {b["block_id"]: b for b in rows}
+    return checks.block_rows(api(rex, session, "session.list_blocks"))
 
 
 def attempts(project):
@@ -154,22 +146,59 @@ def limit():
     return int(value)
 
 
-def capacity(project, rex, active_blocks, errors):
-    from inventory import activity, records
+def reserved(run):
+    """A follow-up holds its slot until receipt is confirmed or the request is withdrawn."""
+    try:
+        rows = checks.followups(run)
+    except ValueError:
+        # An unreadable record may be an unresolved request. Hold the slot until someone looks.
+        return True
+    return bool(rows) and rows[-1]["state"] in ("reserved", "ambiguous")
+
+
+def status_reading(rex, block, readings):
+    """Program status of one terminal, read at most once per admission decision.
+
+    A decision that reads a terminal twice can act on the reading it likes. Every check of one
+    decision shares this reading, and a failed read stays failed."""
+    if block not in readings:
+        try:
+            readings[block] = json.loads(rex("block", "call", "-b", block, "program_status"))
+        except Exception as exc:
+            readings[block] = exc
+    if isinstance(readings[block], Exception):
+        raise readings[block]
+    return readings[block]
+
+
+def capacity(project, rex, active_blocks, errors, readings=None):
+    from inventory import activity, records, unsettled
+    readings = {} if readings is None else readings
     available = limit()
     counted = set()
     for _, _, run in attempts(project):
         block = run.get("block")
+        if reserved(run):
+            # Held whether or not the pane is still listed, until confirmed or withdrawn.
+            available -= 1
+            counted.add(block)
+            continue
         if not block and run.get("launch_id") and not run.get("checked_absent") and exit_status(run) is None:
             available -= 1
         if block in counted or block not in active_blocks:
             continue
         counted.add(block)
-        if exit_status(run) is not None:
-            continue
         try:
-            statuses = json.loads(rex("block", "call", "-b", block, "program_status"))
-            state, _ = activity(records(statuses), run["agent"])
+            rows = records(status_reading(rex, block, readings))
+            if exit_status(run) is not None:
+                # The exited provider's own row is stale. A child that outlived it still works here.
+                if unsettled(rows, run["agent"], exited=True):
+                    available -= 1
+                continue
+            state, _ = activity(rows, run["agent"])
+            # Only one quiet row of the provider's own, with no busy child, releases the slot.
+            if unsettled(rows, run["agent"]):
+                state = "unknown"
         except errors:
             state = "unknown"
         if state not in ("idle", "done") or (

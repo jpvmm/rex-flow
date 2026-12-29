@@ -60,7 +60,7 @@ With the optional shortcuts installed, focus the coordinator and press **Ctrl+Cm
 | Enter | Show a detached terminal below the monitor or focus an existing pane |
 | Esc | Hide the selected terminal from the monitor that attached it |
 | L | Inspect a snapshot of terminal output. Use Esc to return |
-| R | Confirm a new attempt for the latest closed worker or reviewer |
+| R | Confirm a new attempt for the latest closed worker or reviewer. A review started here is always a new one |
 | X | Confirm stopping a managed background terminal |
 | H | Toggle history, including older completions |
 | Q | Close the monitor and leave the agents running |
@@ -71,9 +71,9 @@ The panel scopes Rex Flow terminals to this project and Rex session. It also lis
 
 Rex events wake the monitor. It also checks managed state about every four seconds and native sources about every ten seconds. After five minutes, completed entries move into history. When nothing is active, the panel shows recent completions. A private per-session history stores up to 256 changes in agent metadata. A completion or an exit never counts as approval. If a provider has no status after 25 seconds, inspect its terminal for startup or permission prompts.
 
-The launcher admits up to four active managed attempts per project by default. Set `REX_FLOW_MAX_ACTIVE` to a number from 1 to 128 to adjust this dispatch limit. Starting, blocked and unknown attempts occupy slots. Completed and established idle sessions can stay open. Ask the coordinator to run the next wave or continue the council as capacity frees up. Native sessions have their own lifecycle.
+The launcher admits up to four active managed attempts per project by default. Set `REX_FLOW_MAX_ACTIVE` to a number from 1 to 128 to adjust this dispatch limit. Starting, blocked and unknown attempts occupy slots. Completed and established idle sessions can stay open. A follow-up to an idle worker holds a slot until receipt is confirmed or withdrawn. Ask the coordinator to run the next wave or continue the council as capacity frees up. Native sessions have their own lifecycle.
 
-For explicit CLI use, `--background` and `--tab` select placement for spawn, parallel, run, resume, review, handoff and council start or continue. Queued work retains its original mode. Use `monitor --json` or the `activity` field of `status --json` for a snapshot. Offline status does not contact providers. The commands `attach`, `detach`, `logs` and `stop` take a task ID, a council member such as `design:critic`, or a launch ID. Attach and detach use the current terminal or an explicit `--anchor BLOCK`. Stop requires `--confirm LAUNCH_ID`. Use `monitor --beside BLOCK` to add the monitor to an existing coordinator.
+For explicit CLI use, `--background` and `--tab` select placement for spawn, parallel, run, resume, review, handoff and council start or continue. A follow-up uses the worker's existing terminal. Queued work retains its original mode. Use `monitor --json` or the `activity` field of `status --json` for a snapshot. Offline status does not contact providers. The commands `attach`, `detach`, `logs` and `stop` take a task ID, a council member such as `design:critic`, or a launch ID. Attach and detach use the current terminal or an explicit `--anchor BLOCK`. Stop requires `--confirm LAUNCH_ID`. Use `monitor --beside BLOCK` to add the monitor to an existing coordinator.
 
 ### Agent permissions
 
@@ -119,7 +119,7 @@ Before assigning each task, the coordinator checks the project's workers, includ
 | Related new task | The coordinator selects a finished worker from the same provider. The new worker forks its conversation when identifiable and receives a copy of its handoff. If no conversation ID is available, only the handoff and changed paths carry over. |
 | Independent work | A fresh worker starts with the project memory and its own brief. Reviewers and council members always start independently. |
 
-New tasks keep separate terminals, branches and worktrees. A finished worker can share knowledge before a merge. A task that needs the actual code waits for integration through `after`. The launcher checks the worker's handoff against its commit and excludes pending transfers, incomplete work and unresolved reviews.
+New tasks keep separate terminals, branches and worktrees. A finished worker can share knowledge before a merge. A task that needs the actual code waits for integration through `after`. The launcher checks the worker's handoff against its commit and excludes pending transfers, incomplete work and unresolved reviews. An approved worker is reusable only while its handoff is byte-for-byte the one the reviewer received. Ready work that nobody reviewed can still share knowledge. Its context is marked unreviewed and `agents --json` reports `reviewed: false`.
 
 A fork can inherit private conversation context within the same provider. The launcher uses a dedicated Claude session ID or looks up a unique Codex CLI thread ID for the exact worker checkout, launch time and brief prefix in the local index. It never selects the latest chat. Missing or incompatible indexes fall back to notes. If the provider has deleted a session, the coordinator can retry with `resume ID --fresh` once the failed tab closes.
 
@@ -174,8 +174,58 @@ If a previous terminal is open, the request stays pending until that terminal cl
 
 1. The [coordinator](rex-orchestrator/SKILL.md) turns the goal into tasks. Each worker starts from the current committed HEAD on a unique `rex/<id>` branch. A new plan launches only its own ready tasks.
 2. Workers record verification in a handoff. Closing a tab does not mark a task complete. Resume keeps the task's worktree and notes.
-3. A reviewer checks a separate detached checkout. Local merge requires an explicit request, a clean target and worktrees, matching commit IDs in the handoff and approval, and a successful conflict check. Rerun integration tests after merging.
+3. A reviewer checks a separate detached checkout. The review records the commit and a SHA-256 digest of the handoff bytes copied for the reviewer. A handoff or review counts only with valid UTF-8 and visible text below its first line. A reused handoff reaches the next worker byte for byte. Local merge requires an explicit request, a clean target and worktrees, matching commit IDs in the handoff and approval, an unchanged handoff and a successful conflict check. Rerun integration tests after merging.
 4. Tasks with dependencies wait until their prerequisites are merged. Ask the coordinator to launch the next wave. It never pushes or publishes changes as part of integration.
+
+### Review loop
+
+> Send the review findings back to the login worker, then review the fix.
+
+Reviewer and worker terminals can stay open through the loop. Nothing is closed to make room.
+
+| Request | What the launcher does |
+| --- | --- |
+| `review ID` again for the same commit and handoff | Reports the existing review if its evidence is intact. Starts nothing. If the reviewer's handoff copy or an approved review checkout was changed, it starts a replacement review instead. `--new` asks for another review of the same evidence. |
+| `review ID` after a new commit or an edited handoff | Starts one new review. Every open earlier reviewer must have a complete verdict for the commit it reviewed and an idle or done provider with no working, blocked, failed or unknown child. A reviewer whose process exited but whose terminal is still open is held to the same verdict and child checks. An older record that does not say which commit it reviewed blocks until its terminal is closed. A refusal names the attempt, launch ID, block, session and reason. |
+| `followup ID` | Copies the completed review to a new `followup-N-review.md` in the worker's notes and types one line pointing to it into the worker's own terminal. `--note` adds instructions, saved as `followup-N.md`. |
+| `merge ID` or reuse after the handoff changed | Refused until a new review covers the current handoff. Approvals recorded before this check also need a new review. A reviewing task with no review record is treated as unapproved. New merges record the handoff digest, so later reuse is checked byte for byte. Tasks merged earlier keep their text-based record. |
+
+A follow-up types nothing unless Rex identifies the calling terminal and it is not the worker's, the latest worker attempt is the only live owner of the task checkout and branch, the pane's foreground process is that provider in that checkout with a real process ID, the provider reports idle or done with no contrary child, and a dispatch slot is free. Status alone cannot prove an empty prompt, so the launcher then reads the last lines of the terminal screen. A capture that Rex does not confirm as reaching the end of the screen is refused. It needs one prompt line (`❯` for Claude Code, `›` for Codex) with nothing after it, inside the provider's known composer layout, with the line above and the line below both present in the capture. For Claude Code that is a rule directly above and below the prompt and up to three recognized footer lines. For Codex it is a blank line on each side and exactly one recognized footer line. A footer line counts only if every ` · ` separated part is a known status item, so a confirmation question on that line is refused. A typed draft on any line, an approval or selection dialog, unknown text near the prompt, a shell or a missing prompt is refused. Pane, owner, exit status, foreground process and its process ID, and status are all read a second time after the slot is reserved, just before the screen, and delivery is confirmed only by the provider's own root status record. A placeholder suggestion shown inside the prompt is refused too, because plain text cannot tell it from a draft. The slot is reserved before typing. Each follow-up gets a number that is unique across all attempts of the task. Its files are created new and never replace an existing file. The record keeps the typed line and a digest of each file. If anything fails before the first input call, the new files, the record and the slot are all removed, so the worker's notes are as they were. After the line is typed, the pane, owner, process and status are read once more. If anything changed or cannot be read, Enter is not pressed and the request is left unconfirmed. Delivery counts only when the worker's status changes to working or blocked within 20 seconds and the pane still runs the same verified process. A status reading that returns after the 20 seconds does not count, whatever it shows. The reservation stays in force if the pane disappears or the task is resumed, until `followup ID --cancel`. Otherwise the launcher shows the pane if it can, leaves the process alone and never resends. The error names the worker's block and launch ID. Read that pane with `attach LAUNCH_ID` or `logs LAUNCH_ID`, because the task ID selects the latest attempt, which is usually the reviewer. Then run `followup ID --cancel` to release the slot. That command types nothing.
+
+The checks rely on provider status reports and local process metadata. The decision to start a review reads each terminal's status once and uses that one reading for both the slot count and the reviewer check, so spare slots never override a busy reviewer. A quiet agent with a working, blocked, failed or unknown child counts as occupying its slot. So does an open terminal whose agent exited while such a child is still running, or whose status cannot be read. Only the exited agent's own stale status row is ignored. A provider that reports no status cannot receive a follow-up and blocks a new review while its terminal is open. Close that terminal yourself after reading it, or wait.
+
+### Trust boundaries
+
+The review loop types into terminals and approves merges, so every value those decisions rest on is checked in one place, `rex-orchestrator/scripts/checks.py`. A value of the wrong type, a blank or padded name, or two fields that contradict each other ends as a refusal. Nothing is repaired or guessed.
+
+| Source | Treated as | What is checked |
+| --- | --- | --- |
+| Handoffs and review reports | Written by agents. Untrusted content. | First-line marker, commit ID, valid UTF-8 with visible text, and the recorded digest of the reviewed bytes. Embedded instructions are never executed. |
+| Rex replies (`whoami`, block list, `process`, `program_status`, `format`, `blob_read`) | Trusted for what they describe, not for their shape. | Field types, one calling pane named consistently by `REX_BLOCK` and Rex, a named program with a process ID above 1 and an absolute folder, status rows with text fields and a well-formed owner, exactly one status row of the worker's own that does not name another process as owner, a process reply whose `foreground` and `child` are well-formed objects, screen length fields that agree with the content, and a screen tail whose length matches the range from the requested offset to the end. |
+| `status.json` written by the launcher | Trusted when internally consistent. | An active review record must describe the latest reviewer attempt: role, the other known provider, report path, commit and digest. Follow-up records must have an ID and a known state. A malformed follow-up record holds its slot until someone inspects it. |
+
+Supported flows are the launcher's own commands. They never produce a review record that points at an older report, and the checks above exist so that an interrupted write, a partial upgrade or a hand edit is refused instead of trusted. This is not a defense against someone with write access to the data directory. That person can also rewrite the digests, the notes and the worktrees. Records of merged tasks are kept as written. Attempt lists are assumed to hold the objects the launcher wrote. Rex Flow does not check that Rex itself reports the truth, and separate Rex calls can still be overtaken by a change in the pane between them.
+
+Shapes seen on a real Rex 1.0.1 server, read from one worker's own pane:
+
+- `whoami --json` returns `block_id` as `block:<uuid>`, equal to `REX_BLOCK`.
+- `format` with `max_bytes` returns a whole screen as `content`, `total` and `eof: true`, where `total` is the UTF-8 byte length of `content`. It returns a longer screen as `content`, `id` and `total` only. Input needs one of these two replies. A reply with content alone, or with null fields, proves no end of screen and is refused. Reading logs for display stays permissive.
+- `process` returns `foreground` and `child` objects with `pid`, `name`, `path` and, for the foreground, `cwd`.
+- `program_status` returns one row without `id` for the agent, with `state`, `app`, `effective_app`, `updated_at` and `owner.pid`. Only a row whose `id` is absent or null is the agent's own. A nonempty text or positive number marks a child. An empty or zero `id` is neither, so the reply is refused.
+- The block list names each terminal once. A listing that repeats a block ID names no single owner and is refused before the launcher looks anything up in it.
+
+- `blob_read` from a byte offset inside a character replaces each dangling continuation byte with U+FFFD, which adds two bytes apiece. Starting after the first byte of a three-byte character returned 5670 bytes for an expected 5666. Starting after its second byte returned 5667 for 5665.
+
+The tail check therefore accepts the exact length, or two extra bytes for each of up to three leading U+FFFD characters at a nonzero offset. One byte short is a truncated reply and is refused. The three-character case, inside a four-byte character, follows from the same rule and was not measured. If Rex behaves differently, follow-ups to long screens are refused. They are not sent on weaker evidence.
+
+Shapes that Rex is not expected to produce are still refused, because a wrong guess types into a terminal: two status rows of the worker's own, an owner that differs from the foreground process, a `child` that is text, a short tail marked as the end, a terminal listed twice, an `id` of zero, or a `block_id` that is a list. The tests simulate them. Their presence in the tests is not a claim that Rex sends them.
+
+The checks are not atomic. Each is a separate Rex call, so these gaps remain:
+
+- Between the screen capture and `send`, and between `send` and Enter, the person or the agent can type in the pane. The process and status are rechecked before Enter. The screen is not.
+- Process identity is a name, a folder and a process ID. A process ID can be reused, and Rex gives no start time to rule that out.
+- The owner check applies only when the status row names an owner. A row without one is accepted on provider name alone.
+- After Enter, receipt means the worker's single status row left idle while the same process stayed in the foreground. It does not prove the agent read the whole message.
 
 The optional skills are `rex-auto`, `rex-spawn`, `rex-parallel`, `rex-status`, `rex-resume`, `rex-review` and `rex-merge`. For troubleshooting, run `~/.local/bin/rex-flow doctor` inside a Rex project terminal. Use `status --offline` if the Rex socket is unavailable. Inspect existing terminals before retrying a launch with an uncertain result.
 
