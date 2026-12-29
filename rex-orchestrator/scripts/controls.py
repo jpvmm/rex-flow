@@ -27,7 +27,7 @@ def output(rex, block, to_end=False):
         raise ValueError("Terminal output unavailable.")
     text = reply["content"]
     partial = "id" in reply or reply.get("eof", True) is not True
-    if not reply.get("eof", True) and reply.get("id") and reply.get("total"):
+    if partial and all(type(reply.get(key)) is int and reply[key] > 0 for key in ("id", "total")):
         request = dict(id=reply["id"], offset=max(0, reply["total"]-16000), max_bytes=100000)
         blob = json.loads(rex("block", "call", "-b", block, "blob_read", json.dumps(request)))
         if not isinstance(blob, dict) or not isinstance(blob.get("data"), str):

@@ -1087,13 +1087,21 @@ class Project:
             return "Rex returned no foreground process for it", None
         program = runtime.foreground(info)
         cwd, pid = program.get("cwd"), program.get("pid")
-        if (program.get("name") != agent or type(pid) is not int or not isinstance(cwd, str) or not cwd
+        # PID 0 and 1 are never an agent. A repeated placeholder would prove nothing about identity.
+        if (program.get("name") != agent or type(pid) is not int or pid <= 1 or not isinstance(cwd, str) or not cwd
                 or Path(cwd).resolve() != work.resolve()):
             return (f"it runs {program.get('name') or 'an unknown program'} in {cwd or 'an unknown folder'}, "
                     f"expected an identified {agent} process in {work}"), None
         if before is not None and pid != before:
             return "its foreground process is no longer the one that was verified", None
         return None, pid
+
+    def inspect_worker(self, *args, **options):
+        """worker_blocker, with every failure to read the pane turned into a reason to refuse."""
+        try:
+            return self.worker_blocker(*args, **options)
+        except Exception as exc:
+            return f"it could not be inspected ({type(exc).__name__}: {exc})", None
 
     def worker_blocker(self, t, worker, session, caller, before=None, screen=True):
         """Name why this pane is not the task's own provider waiting for input, with its process ID.
@@ -1168,7 +1176,7 @@ class Project:
                 self.unconfirmed(args.id, worker, record, f"after the input, {reason}")
             record.update(state="delivered", observed=state)
             self.save()
-            print(f"{args.id} → follow-up {len(worker['followups'])} received. {agent} is {state}."
+            print(f"{args.id} → follow-up {record['number']} received. {agent} is {state}."
                   + (" It needs attention. Inspect its terminal." if state == "blocked" else ""))
 
     def unconfirmed(self, name, worker, record, reason):
@@ -1218,7 +1226,8 @@ class Project:
             raise Error("No completed review and no --note. There is nothing to send.")
         digest = hashlib.sha256((feedback or b"") + b"\0" + note.encode()).hexdigest()
         if last.get("state") == "delivered" and last.get("digest") == digest:
-            print(f"Follow-up {len(history)} already delivered this feedback to {name}. Nothing was sent.")
+            print(f"Follow-up {last.get('number', len(history))} already delivered this feedback to {name}. "
+                  "Nothing was sent.")
             return None
 
         if t["state"] not in ("dispatched", "reviewing") or t.get("pending_handoff"):
@@ -1233,61 +1242,62 @@ class Project:
             raise Error("Rex did not identify the calling terminal, so it cannot be told apart from the "
                         "worker. Run this from the coordinator pane. Nothing was typed.")
         refusal = f"The {name} worker in block {block} cannot take a follow-up: %s. Nothing was typed."
-        reason, pid = self.worker_blocker(t, worker, session, caller)
+        reason, pid = self.inspect_worker(t, worker, session, caller)
         if reason:
             raise Error(refusal % reason)
         if not self.free_slots():
             raise Error("Concurrency limit reached. A follow-up puts an idle worker back to work. "
                         "Retry when a slot opens. Nothing was typed.")
 
-        number = len(history) + 1
-        record = dict(id=uuid4().hex, state="reserved", at=int(time.time()), digest=digest)
-        # Staged under hidden names. A refused follow-up must not replace notes a later resume reads.
-        staged = {}
+        # Notes belong to the task, not to one attempt, and a saved instruction is never replaced.
+        number = 1 + sum(len(run.get("followups", [])) for run in t["attempts"])
+        while any((notes / name).exists() or (notes / name).is_symlink()
+                  for name in (f"followup-{number}.md", f"followup-{number}-review.md")):
+            number += 1
+        files = {}
         if feedback is not None:
-            staged[notes / "feedback.md"] = feedback
+            files[notes / f"followup-{number}-review.md"] = feedback
         if note:
-            staged[notes / f"followup-{number}.md"] = (note + "\n").encode("utf-8")
-        drafts = {path: path.with_name(f".{path.name}.{record['id']}") for path in staged}
-        message = (f"Rex follow-up {number} · {name}: read {' and '.join(map(str, staged))}. Address it on "
+            files[notes / f"followup-{number}.md"] = (note + "\n").encode("utf-8")
+        message = (f"Rex follow-up {number} · {name}: read {' and '.join(map(str, files))}. Address it on "
                    f"{t['branch']} in this checkout, verify, commit your own work, then rewrite "
                    f"{notes / 'handoff.md'} with first line READY and the new full git rev-parse HEAD, "
                    "followed by checks and outcomes.")
         if not message.isprintable():
             raise Error("The notes path contains control characters. Nothing was typed.")
-        record["message"] = message
+        record = dict(id=uuid4().hex, number=number, state="reserved", at=int(time.time()), digest=digest,
+                      message=message,
+                      files={path.name: hashlib.sha256(data).hexdigest() for path, data in files.items()})
+        # Until the first input call, any failure must leave the notes, the record and the slot as found.
+        created = []
         try:
-            for path, data in staged.items():
-                local_file(path)
-                drafts[path].write_bytes(data)
+            for path, data in files.items():
+                with path.open("xb") as out:
+                    created.append(path)
+                    out.write(data)
             worker["followups"] = [*history, record]
             self.save()
             # The capacity scan and the writes above took time. Check everything again, right before typing.
-            try:
-                reason, _ = self.worker_blocker(t, worker, session, caller, pid)
-            except FAILURES as exc:
-                reason = f"it could not be inspected ({exc})"
+            reason, _ = self.inspect_worker(t, worker, session, caller, pid)
             if reason:
-                worker["followups"] = history
-                if not history:
-                    del worker["followups"]
-                self.save()
                 raise Error(refusal % reason)
-            for path, draft in drafts.items():
-                os.replace(draft, path)
-        finally:
-            for draft in drafts.values():
-                if draft.exists():
-                    draft.unlink()
+        except BaseException as exc:
+            for path in created:
+                with contextlib.suppress(OSError):
+                    path.unlink()
+            worker["followups"] = history
+            if not history:
+                del worker["followups"]
+            self.save()
+            if isinstance(exc, Exception) and not isinstance(exc, Error):
+                raise Error(refusal % f"its notes could not be prepared ({type(exc).__name__}: {exc})") from exc
+            raise
         try:
             rex("send", "-b", block, message)
         except FAILURES as exc:
             self.unconfirmed(name, worker, record, f"Rex did not confirm the typed line ({exc})")
         # Enter submits whatever holds the line. Press it only for the process that was verified.
-        try:
-            reason, _ = self.worker_blocker(t, worker, session, caller, pid, screen=False)
-        except FAILURES as exc:
-            reason = f"it could not be inspected ({exc})"
+        reason, _ = self.inspect_worker(t, worker, session, caller, pid, screen=False)
         if reason:
             self.unconfirmed(name, worker, record, f"the line was typed but Enter was not pressed, because {reason}")
         try:

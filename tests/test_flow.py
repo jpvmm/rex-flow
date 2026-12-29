@@ -1311,9 +1311,9 @@ class FlowTest(unittest.TestCase):
             placed = len(self.tabs) - len(self.background)
 
             self.assertIn("received", self.cli("followup", "api"))
-            self.assertEqual((notes / "feedback.md").read_bytes(), report.read_bytes())
+            self.assertEqual((notes / "followup-1-review.md").read_bytes(), report.read_bytes())
             self.assertEqual([call[:3] for call in self.typed], [("send", "-b", worker), ("send-key", "-b", worker)])
-            self.assertIn(str(notes / "feedback.md"), self.typed[0][3])
+            self.assertIn(str(notes / "followup-1-review.md"), self.typed[0][3])
             self.assertEqual(flow.Project().free_slots(), 0)
 
             second = self.commit(work, "api.py", "v2")
@@ -1490,7 +1490,9 @@ class FlowTest(unittest.TestCase):
         refused("runs zsh", processes=dict(foreground=dict(name="zsh", cwd=str(work), pid=7)))
         refused("expected an identified codex process in",
                 processes=dict(foreground=dict(name="codex", cwd=str(self.repo), pid=7)))
-        refused("expected an identified codex process in", processes=dict(foreground=dict(name="codex", cwd=str(work))))
+        for pid in (None, 0, 1, -4006, True, "4006", 4006.0):
+            refused("expected an identified codex process in",
+                    processes=dict(foreground=dict(name="codex", cwd=str(work), pid=pid)))
         refused("Rex returned no foreground process", processes=dict(foreground=None))
         self.status["pane-1"] = [dict(app="claude-code", state="working")]
         refused("Concurrency limit reached", limit="1")
@@ -1513,7 +1515,7 @@ class FlowTest(unittest.TestCase):
         refused("started less than 15 seconds ago")
 
         self.assertEqual(self.typed, [])
-        self.assertFalse((flow.Project().home / "api/notes/feedback.md").exists())
+        self.assertEqual([p.name for p in (flow.Project().home / "api/notes").glob("*followup*")], [])
         self.assertNotIn("followups", flow.Project().task("api")["attempts"][0])
 
     def test_unconfirmed_follow_up_keeps_its_slot_and_is_never_resent(self):
@@ -1578,7 +1580,7 @@ class FlowTest(unittest.TestCase):
         self.assertNotIn("\n", message)
         self.assertNotIn("empty input", message)
         self.assertEqual(self.typed[1][3], "enter")
-        self.assertFalse((notes / "feedback.md").exists())
+        self.assertFalse((notes / "followup-1-review.md").exists())
 
     def test_follow_up_reads_the_screen_and_needs_one_empty_prompt(self):
         rule = "─" * 40
@@ -1731,7 +1733,7 @@ class FlowTest(unittest.TestCase):
         with patch.object(Path, "read_bytes", replaced_after_read), patch.object(flow, "FOLLOWUP_WAIT", 5):
             self.assertIn("received", self.cli("followup", "api"))
         self.assertEqual(report.read_text(), "incomplete")
-        self.assertEqual((flow.Project().home / "api/notes/feedback.md").read_bytes(), validated)
+        self.assertEqual((flow.Project().home / "api/notes/followup-1-review.md").read_bytes(), validated)
 
     def test_follow_up_rechecks_the_process_right_before_typing(self):
         self.reviewed("api", "CHANGES")
@@ -2060,5 +2062,90 @@ class FlowTest(unittest.TestCase):
         del self.screens["pane-0"]
         self.assertIn("received", self.cli("followup", "api", "--note", "new request"))
         self.assertEqual((notes / "followup-1.md").read_text(), "new request\n")
-        self.assertIn("CHANGES", (notes / "feedback.md").read_text())
-        self.assertEqual(sorted(path.name for path in notes.iterdir()), sorted(before + ["followup-1.md"]))
+        self.assertIn("CHANGES", (notes / "followup-1-review.md").read_text())
+        self.assertEqual((notes / "feedback.md").read_text(), "Earlier feedback the worker may still need.")
+        self.assertEqual(sorted(path.name for path in notes.iterdir()),
+                         sorted(before + ["followup-1.md", "followup-1-review.md"]))
+
+    def test_failure_before_any_input_restores_notes_record_and_slot(self):
+        _, report = self.reviewed("api", "CHANGES")
+        notes = flow.Project().home / "api/notes"
+        (notes / "feedback.md").write_text("Earlier feedback.")
+        before = {path.name: path.read_bytes() for path in notes.iterdir() if path.is_file()}
+        ready = "• Done.\n\n›\n\n  71% context left"
+        opened = Path.open
+
+        def no_note(path, *args, **kwargs):
+            if path.name == "followup-1.md":
+                raise PermissionError("denied")
+            return opened(path, *args, **kwargs)
+
+        def capture(reply):
+            def answer(*args):
+                if args[4:5] == ("format",):
+                    return json.dumps(reply)
+                if args[4:5] == ("blob_read",):
+                    return json.dumps(dict(id=7, data=ready, total=40000, eof=True))
+                return self.rex(*args)
+            return patch.object(flow, "rex", side_effect=answer)
+
+        def scan_fails(*args):
+            if args[:2] == ("block", "call") and args[4] == "process" and scan_fails.calls:
+                raise RuntimeError("unexpected")
+            scan_fails.calls = scan_fails.calls or args[:2] == ("block", "ls")
+            return self.rex(*args)
+        scan_fails.calls = False
+        partial = dict(content=ready, id=7, eof=False)
+        failures = [(patch.object(Path, "open", no_note), "notes could not be prepared .PermissionError: denied"),
+                    (patch.object(flow, "rex", side_effect=scan_fails), "could not be inspected .RuntimeError")]
+        failures += [(capture(dict(partial, **fields)), "did not confirm the end")
+                     for fields in (dict(total="40000"), dict(total=0), dict(total=-5), dict(total=True),
+                                    dict(total=40000, id="7"), dict(total=40000, id=0), dict(total=40000, id=-7),
+                                    dict(total=None), dict(total=40000.0))]
+        failures += [(capture(dict(content=None)), "could not be inspected"), (capture([]), "could not be inspected")]
+        with patch.dict(os.environ, {"REX_FLOW_MAX_ACTIVE": "1"}):
+            for failing, reason in failures:
+                with failing, self.assertRaisesRegex(flow.Error, reason + ".*Nothing was typed"):
+                    self.cli("followup", "api", "--note", "new request")
+                self.assertEqual({p.name: p.read_bytes() for p in notes.iterdir() if p.is_file()}, before)
+                self.assertNotIn("followups", flow.Project().task("api")["attempts"][0])
+                self.assertEqual(flow.Project().free_slots(), 1)
+            self.assertEqual(self.typed, [])
+            self.assertIn("follow-up 1 received", self.cli("followup", "api", "--note", "new request"))
+        self.assertEqual((notes / "feedback.md").read_text(), "Earlier feedback.")
+        self.assertEqual((notes / "followup-1-review.md").read_bytes(), report.read_bytes())
+
+    def test_each_follow_up_keeps_its_own_exact_message_across_attempts(self):
+        self.cli("spawn", "api", "claude", "Add endpoint")
+        self.settle()
+        notes = flow.Project().home / "api/notes"
+        self.assertIn("follow-up 1 received", self.cli("followup", "api", "--note", "First instruction."))
+        self.settle()
+        self.assertIn("Follow-up 1 already delivered", self.cli("followup", "api", "--note", "First instruction."))
+        self.tabs["unrelated"] = self.tabs.pop("pane-0")
+        self.cli("resume", "api")
+        self.assertEqual(flow.Project().task("api")["attempts"][1]["block"], "pane-1")
+        self.settle()
+        (notes / "followup-2-review.md").write_text("A file someone else left here.")
+        self.assertIn("follow-up 3 received", self.cli("followup", "api", "--note", "Second instruction."))
+        self.settle()
+        self.receives = False
+        with patch.object(flow, "FOLLOWUP_WAIT", 0), self.assertRaisesRegex(flow.Error, "unconfirmed"):
+            self.cli("followup", "api", "--note", "Third instruction.")
+        self.cli("followup", "api", "--cancel")
+        self.receives = True
+        self.settle()
+        self.assertIn("follow-up 5 received", self.cli("followup", "api", "--note", "Fifth file."))
+        saved = {path.name: path.read_text() for path in notes.glob("followup-*")}
+        self.assertEqual(saved, {"followup-1.md": "First instruction.\n",
+                                 "followup-2-review.md": "A file someone else left here.",
+                                 "followup-3.md": "Second instruction.\n", "followup-4.md": "Third instruction.\n",
+                                 "followup-5.md": "Fifth file.\n"})
+        records = [f for run in flow.Project().task("api")["attempts"] for f in run.get("followups", [])]
+        self.assertEqual([(f["number"], f["state"]) for f in records],
+                         [(1, "delivered"), (3, "delivered"), (4, "withdrawn"), (5, "delivered")])
+        for record in records:
+            for name, digest in record["files"].items():
+                self.assertEqual(flow.hashlib.sha256((notes / name).read_bytes()).hexdigest(), digest)
+                self.assertIn(str(notes / name), record["message"])
+        self.assertEqual([call[3] for call in self.typed if call[0] == "send"], [f["message"] for f in records])
