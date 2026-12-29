@@ -8,9 +8,9 @@ Follow up with “Which tasks are blocked?” or “Merge just the login fix.”
 
 ### Updates in open conversations
 
-Before each project task or follow-up, the coordinator checks the installed Rex Orchestrator and seven shortcut skills. It loads the instructions on first use and whenever their contents change. Each conversation tracks its own revision. A refresh keeps the current goal, tabs, checkouts, project memory and permissions intact.
+Before each project task or follow-up, the coordinator checks the installed Rex Orchestrator and seven shortcut skills. It loads the instructions on first use and whenever their contents change. In a Git project, it checks a separate revision for project notes, coordinator checkpoints and recent task IDs. Each chat reads the project context on first use and again when that revision changes.
 
-Coordinators opened before this change receive a refresh notice on their next `doctor`, `status --json` or `agents --json` check. Idle tabs and running workers keep their current instructions. Refresh reads local files from the launcher installation. It never pulls from GitHub or injects messages into other tabs.
+Coordinators opened before this change receive a refresh notice on their next `doctor`, `status --json` or `agents --json` check. Idle tabs and running workers keep their current instructions. Refresh reads local files and reports the project revision without printing private notes. It never pulls from GitHub or injects messages into other tabs.
 
 ## Install on macOS
 
@@ -131,7 +131,17 @@ When dependencies are still pending, an automatic choice is shown as `decided wh
 
 > Remember that we use Postgres for transactional writes. Add a load test to the backlog.
 
-The coordinator reads the project's notes before planning. It records confirmed facts and accepted decisions. Each worker and reviewer gets a fresh snapshot at launch. The first dispatch or explicit memory update creates `.rex/` in the original checkout. You can also initialize memory in a Git repository before the first commit.
+Start a new Codex or Claude Orchestrator in the same Git project to pick up where you left off. Before greeting you, the coordinator reads the shared notes, up to three recent checkpoints and the latest task IDs with `rex-flow memory show --coordinator`. It waits for your goal before continuing. Choose a saved Codex conversation in **Ctrl+Cmd+O** when you need its full history.
+
+After meaningful progress the coordinator saves a short English summary of the verified work, remaining issues and next step with `rex-flow memory checkpoint`. This depends on the coordinator saving the summary during the task. Closing a tab cannot recover unsaved progress. Existing projects can use their notes and task IDs immediately, even before the first checkpoint. Rex Flow does not import private chat transcripts.
+
+The startup view reports how many older checkpoints it omitted and where to find the full log. The coordinator checks earlier entries when needed and keeps unresolved blockers in the backlog so that progress in other conversations cannot hide them.
+
+The coordinator records confirmed facts and accepted decisions separately. Each worker and reviewer gets a fresh snapshot of the five shared sections at launch. The first dispatch or memory update creates `.rex/` in the main Git checkout. A linked worktree can read shared notes. The coordinator runs writes from the main checkout, even before the project's first commit.
+
+If a previous version saved memory in a linked worktree, preserve its private notes before removing that worktree. If the saved checkout has already disappeared, `rex-flow memory repair` in the main checkout reconnects local memory and keeps existing notes. Deleted files require a backup. Repair leaves task branches and checkouts unchanged.
+
+Previously registered task worktrees can still run, resume, review and merge on their saved branch. They read the registered notebook without moving it. Projects with tasks that predate memory initialize the notebook in the main checkout. Bare repositories keep their existing memory checkout or use the previously registered task checkout. First-time setup without a registered checkout and repairs require a non-bare main checkout.
 
 | Local file | Purpose |
 | --- | --- |
@@ -140,6 +150,7 @@ The coordinator reads the project's notes before planning. It records confirmed 
 | `.rex/decisions.md` | Accepted choices and rationale |
 | `.rex/conventions.md` | Coding conventions and verified checks |
 | `.rex/backlog.md` | Follow-ups and blockers |
+| `.rex/handoffs/coordinator.md` | Local checkpoint log, excluded from worker and council snapshots |
 
 The generated `.rex/.gitignore` excludes only the managed notes, handoffs, proposals and itself. Keep secrets out of these files. Agents receive the notes as context. Running tabs retain their original snapshot. Reading status or memory and previewing tasks leave the project untouched.
 

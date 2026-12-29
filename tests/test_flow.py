@@ -862,6 +862,8 @@ class FlowTest(unittest.TestCase):
                 self.assertIn("~/.local/bin/rex-flow refresh", prompt)
                 self.assertIn("--since", prompt)
                 self.assertLess(prompt.index("rex-flow refresh"), prompt.index("agents --json"))
+                self.assertIn("rex-flow memory show --coordinator", prompt)
+                self.assertIn("rex-flow memory checkpoint", prompt)
 
     def test_only_a_user_preference_can_enable_bypass(self):
         (self.repo / "flow-permissions").write_text("bypass")
@@ -1032,6 +1034,324 @@ class FlowTest(unittest.TestCase):
         report = self.cli("show", "login")
         self.assertIn("Waiting on a fixture.", report)
         self.assertIn("Waiting on a token.", report)
+
+    def test_new_coordinator_recalls_prior_progress_without_putting_notes_in_argv(self):
+        self.cli("memory", "add", "decisions", "Use the shared router.")
+        with patch.object(sys, "stdin", io.StringIO("Router verified. Pending mobile smoke test.\n")):
+            self.cli("memory", "checkpoint")
+        folder = self.repo / "nested"
+        folder.mkdir()
+        os.chdir(folder)
+        for provider in flow.HOSTS:
+            with patch.object(flow.os, "execv") as launch:
+                self.cli("chat", provider)
+            argv = launch.call_args.args[1]
+            prompt = argv[-1]
+            self.assertIn(flow.RECALL + " before greeting", prompt)
+            self.assertLess(prompt.index(flow.RECALL), prompt.index("ask what"))
+            self.assertNotIn("shared router", str(argv))
+            self.assertNotIn("mobile smoke test", str(argv))
+            recall = self.cli(*flow.RECALL.split()[1:])
+            self.assertIn("Use the shared router.", recall)
+            self.assertIn("Pending mobile smoke test.", recall)
+            self.assertIn("End of project memory", recall)
+        self.assertFalse(self.tabs)
+        flow.clean(self.repo)
+        second = self.base / "another project"
+        second.mkdir()
+        os.chdir(second)
+        flow.git(".", "init", "-b", "main")
+        other = self.cli("memory", "show", "--coordinator")
+        self.assertNotIn("shared router", other)
+        self.assertNotIn("mobile smoke test", other)
+        self.assertFalse(Path(".rex").exists())
+        self.assertFalse(flow.Project().home.exists())
+
+    def test_memory_revision_tracks_other_conversations_independently_of_skills(self):
+        skills = self.cli("refresh").splitlines()[0].split()[-1]
+
+        def version():
+            response = self.cli("refresh", "--since", skills)
+            self.assertIn("Unchanged", response)
+            self.assertIn(flow.RECALL, response)
+            self.assertNotIn("Private detail", response)
+            context = self.cli("memory", "show", "--coordinator")
+            rev = context.splitlines()[-1].split()[-1]
+            self.assertIn("Project memory " + rev, response)
+            return rev
+
+        empty = version()
+        self.assertFalse((self.repo / ".rex").exists())
+        self.cli("memory", "add", "architecture", "Private detail A")
+        first = version()
+        self.assertNotEqual(first, empty)
+        path = self.repo / ".rex/architecture.md"
+        stamp = path.stat()
+        path.write_text(path.read_text().replace("detail A", "detail B"))
+        os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        second = version()
+        self.assertNotEqual(first, second)
+        self.cli("memory", "checkpoint", "Private detail C")
+        self.assertNotEqual(second, version())
+
+    def test_linked_checkout_cannot_claim_initial_memory(self):
+        linked = self.base / "temporary checkout"
+        flow.git(".", "worktree", "add", "--detach", str(linked))
+        os.chdir(linked)
+        self.assertIn(str(self.repo), self.cli("memory", "show", "--coordinator"))
+        for args in [("checkpoint", "Disposable"), ("init",), ("add", "project", "Disposable")]:
+            with self.assertRaises(flow.Error) as rejected:
+                self.cli("memory", *args)
+            self.assertIn(str(self.repo), str(rejected.exception))
+        self.assertFalse((linked / ".rex").exists())
+        self.assertFalse((self.repo / ".rex").exists())
+        self.assertFalse(flow.Project().file.exists())
+        os.chdir(self.repo)
+        self.cli("memory", "checkpoint", "Durable checkpoint")
+        os.chdir(linked)
+        self.assertIn("Durable checkpoint", self.cli("memory", "show", "--coordinator"))
+        os.chdir(self.repo)
+        flow.git(".", "worktree", "remove", str(linked))
+        self.assertIn("Durable checkpoint", self.cli("memory", "show", "--coordinator"))
+        self.assertEqual(flow.Project().data["memory_root"], str(self.repo))
+
+    def test_repair_missing_legacy_memory_root_keeps_existing_notes_and_task_metadata(self):
+        linked = self.base / "old memory checkout"
+        flow.git(".", "worktree", "add", "--detach", str(linked))
+        self.cli("memory", "add", "project", "Keep my original notes.")
+        project = flow.Project()
+        project.data.update(memory_root=str(linked), root=str(self.repo), branch="main")
+        project.save()
+        before = project.file.read_bytes()
+        with self.assertRaisesRegex(flow.Error, "missing saved checkout"):
+            self.cli("memory", "repair")
+        self.assertIn("Legacy memory", self.cli("memory", "show", "--coordinator"))
+        flow.git(".", "worktree", "remove", str(linked))
+        for args in [("show",), ("show", "--coordinator"), ("checkpoint", "New progress")]:
+            with self.assertRaisesRegex(flow.Error, "rex-flow memory repair"):
+                self.cli("memory", *args)
+        self.assertIn("rex-flow memory repair", self.cli("refresh"))
+        self.assertEqual(project.file.read_bytes(), before)
+        self.assertIn("reconnected", self.cli("memory", "repair"))
+        self.assertEqual(flow.Project().data, dict(project.data, memory_root=str(self.repo)))
+        self.cli("memory", "checkpoint", "New progress")
+        context = self.cli("memory", "show", "--coordinator")
+        self.assertIn("Keep my original notes.", context)
+        self.assertIn("New progress", context)
+        self.assertFalse(linked.exists())
+
+    def test_reused_legacy_directory_cannot_supply_another_projects_notes(self):
+        other = self.base / "reused"
+        other.mkdir()
+        flow.git(other, "init", "-b", "main")
+        (other / ".rex").mkdir()
+        (other / ".rex/project.md").write_text("Unrelated context")
+        self.cli("memory", "init")
+        project = flow.Project()
+        project.data["memory_root"] = str(other)
+        project.save()
+        with self.assertRaisesRegex(flow.Error, "does not belong"):
+            self.cli("memory", "show", "--coordinator")
+        with self.assertRaisesRegex(flow.Error, "missing saved checkout"):
+            self.cli("memory", "repair")
+        self.assertFalse((other / ".rex/handoffs").exists())
+
+    def test_saved_linked_task_root_can_run_review_and_merge_with_either_memory_owner(self):
+        self.cli("memory", "add", "project", "Notes in main.")
+        linked = self.base / "legacy task checkout"
+        flow.git(".", "worktree", "add", "-b", "release", str(linked))
+        os.chdir(linked)
+        with self.assertRaises(flow.Error):
+            self.cli("spawn", "new", "claude", "Cannot establish a new task root here")
+        legacy = flow.ProjectMemory(linked)
+        legacy.prepare(flow.git)
+        legacy.add("project", "Notes in legacy.")
+        for name, owner in (("legacy", linked), ("main", self.repo)):
+            project = flow.Project()
+            project.data.update(root=str(linked), memory_root=str(owner), branch="release")
+            project.tasks.update(flow.validate({"tasks": [
+                dict(id=name, agent="codex", goal="Work on " + name)]}, project.tasks))
+            project.save()
+            with self.assertRaisesRegex(flow.Error, "from"):
+                self.cli("memory", "checkpoint", "Forbidden")
+            self.cli("run")
+            snapshot = project.home / name / "notes/project-memory.md"
+            self.assertIn(f"Notes in {name}.", snapshot.read_text())
+            self.tabs.clear()
+            self.cli("resume", name, "--fresh")
+            self.finish(name, name + ".txt", "Done")
+            self.cli("merge", name)
+            after = flow.Project().data
+            self.assertEqual((after["root"], after["memory_root"]), (str(linked), str(owner)))
+            self.assertTrue((linked / (name + ".txt")).exists())
+            self.assertFalse((self.repo / (name + ".txt")).exists())
+            self.tabs.clear()
+
+    def exercise_pre_memory_project(self, checkout, branch, owner):
+        os.chdir(checkout)
+        project = flow.Project()
+        with project.locked():
+            project.data.update(root=str(checkout), branch=branch)
+            project.tasks.update(flow.validate({"tasks": [
+                dict(id="upgrade", agent="codex", goal="Finish work from an earlier version")]}, {}))
+            project.save()
+        self.assertFalse((checkout / ".rex").exists())
+        self.assertFalse((owner / ".rex").exists())
+        self.cli("run")
+        self.tabs.clear()
+        self.cli("resume", "upgrade", "--fresh")
+        self.finish("upgrade", "upgrade.txt", "Done")
+        self.cli("merge", "upgrade")
+        after = flow.Project().data
+        self.assertEqual((after["root"], after["branch"], after["memory_root"]),
+                         (str(checkout), branch, str(owner)))
+        self.assertTrue((checkout / "upgrade.txt").exists())
+        if owner != checkout:
+            self.assertFalse((checkout / ".rex").exists())
+        os.chdir(owner)
+        self.cli("memory", "checkpoint", "Upgrade complete")
+        os.chdir(checkout)
+        self.assertIn("Upgrade complete", self.cli("memory", "show", "--coordinator"))
+
+    def test_pre_memory_project_initializes_main_without_moving_linked_tasks(self):
+        linked = self.base / "old task checkout"
+        flow.git(".", "worktree", "add", "-b", "release", str(linked))
+        self.exercise_pre_memory_project(linked, "release", self.repo)
+
+    def test_legacy_council_preserves_shared_rex_files_and_initializes_only_in_main(self):
+        (self.repo / ".rex").mkdir()
+        self.commit(self.repo, ".rex/shared.json", '{"shared": true}')
+        linked = self.base / "old council checkout"
+        flow.git(".", "worktree", "add", "-b", "release", str(linked))
+        os.chdir(linked)
+        project = flow.Project()
+        with project.locked():
+            project.data.update(root=str(linked), branch="release")
+            project.save()
+        self.cli("council", "start", "design", "Compare two approaches.")
+        self.assertEqual(flow.Project().data["memory_root"], str(self.repo))
+        self.assertEqual(len(self.tabs), 4)
+        self.assertTrue((self.repo / ".rex/.gitignore").is_file())
+        self.assertEqual([f.name for f in (linked / ".rex").iterdir()], ["shared.json"])
+        for root in (linked, self.repo):
+            self.assertEqual((root / ".rex/shared.json").read_text(), '{"shared": true}')
+            flow.clean(root)
+
+    def bare_checkout(self):
+        bare, checkout = self.base / "example.git", self.base / "app-main"
+        flow.git(".", "clone", "--bare", str(self.repo), str(bare))
+        flow.git(bare, "config", "user.name", "Test")
+        flow.git(bare, "config", "user.email", "test@example.invalid")
+        flow.git(bare, "worktree", "add", str(checkout), "main")
+        return checkout
+
+    def test_pre_memory_bare_project_uses_the_registered_checkout(self):
+        checkout = self.bare_checkout()
+        self.exercise_pre_memory_project(checkout, "main", checkout)
+
+    def test_bare_repository_preserves_a_validated_existing_owner(self):
+        checkout = self.bare_checkout()
+        os.chdir(checkout)
+        with self.assertRaisesRegex(flow.Error, "non-bare"):
+            self.cli("memory", "checkpoint", "No arbitrary owner")
+        with self.assertRaisesRegex(flow.Error, "non-bare"):
+            self.cli("spawn", "first", "claude", "No arbitrary owner")
+        self.assertFalse((checkout / ".rex").exists())
+        project = flow.Project()
+        project.data.update(root=str(checkout), branch="main", memory_root=str(checkout))
+        project.save()
+        notes = flow.ProjectMemory(checkout)
+        notes.prepare(flow.git)
+        notes.add("architecture", "Legacy architecture.")
+        self.assertIn("Legacy architecture.", self.cli("memory", "show", "--coordinator"))
+        self.cli("memory", "checkpoint", "A new checkpoint.")
+        self.cli("spawn", "update", "claude", "Use the existing repository")
+        self.finish("update", "bare.txt", "Test")
+        self.cli("merge", "update")
+        self.assertEqual((checkout / "bare.txt").read_text(), "Test")
+        self.assertIn("A new checkpoint.", self.cli("memory", "show", "--coordinator"))
+
+    def test_refresh_only_ignores_discovery_outside_a_repository(self):
+        revision = flow.installed_skills()[0]
+        os.chdir(self.base)
+        self.assertNotIn("Cannot check", self.cli("refresh", "--since", revision))
+        os.chdir(self.repo)
+        with patch.object(flow, "git", side_effect=flow.Error("fatal: detected dubious ownership")):
+            warning = self.cli("refresh", "--since", revision)
+        self.assertIn("Cannot check project memory", warning)
+        self.assertIn("dubious ownership", warning)
+        self.assertNotIn("Project memory ", warning)
+        with patch.object(flow, "git", side_effect=[str(self.repo), flow.Error("fatal: not a git repository (or any error)")]):
+            self.assertIn("Cannot check project memory", self.cli("refresh", "--since", revision))
+
+    def test_coordinator_sees_omitted_checkpoint_count_log_location_and_unresolved_blockers(self):
+        self.cli("memory", "add", "backlog", "Authentication is blocked on a token.")
+        self.cli("memory", "checkpoint", "Coordinator A paused.")
+        for n in range(3):
+            self.cli("memory", "checkpoint", f"Coordinator B step {n}")
+        context = self.cli("memory", "show", "--coordinator")
+        self.assertIn("Older checkpoints omitted: 1", context)
+        path = self.repo / ".rex/handoffs/coordinator.md"
+        self.assertIn(str(path), context)
+        self.assertNotIn("Coordinator A paused.", context)
+        self.assertIn("Coordinator A paused.", path.read_text())
+        self.assertIn("Authentication is blocked", context)
+        self.cli("memory", "checkpoint", "Coordinator B done.")
+        self.assertIn("Older checkpoints omitted: 2", self.cli("memory", "show", "--coordinator"))
+
+    def test_concurrent_first_checkpoints_preserve_both_coordinators(self):
+        processes = [subprocess.Popen([sys.executable, "-B", flow.__file__, "memory", "checkpoint", text],
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                     for text in ("Coordinator A", "Coordinator B")]
+        for process in processes:
+            _, err = process.communicate(timeout=15)
+            self.assertEqual(process.returncode, 0, err)
+        context = self.cli("memory", "show", "--coordinator")
+        self.assertEqual(context.count("Coordinator A"), 1)
+        self.assertEqual(context.count("Coordinator B"), 1)
+        self.assertNotIn("Older checkpoints omitted", context)
+        self.assertEqual(flow.Project().data["memory_root"], str(self.repo))
+
+    def test_checkpoint_history_is_bounded_on_read_and_excluded_from_worker_snapshots(self):
+        for n in range(4):
+            path = Path(self.cli("memory", "checkpoint", f"Milestone {n}").strip())
+        self.cli("memory", "checkpoint", "Milestone 3")
+        self.assertEqual(len(path.read_text().splitlines()), 4)
+        self.assertTrue(flow.git(".", "check-ignore", str(path)))
+        self.cli("spawn", "parser", "codex", "Check parsing")
+        context = self.cli("memory", "show", "--coordinator")
+        self.assertNotIn("Milestone 0", context)
+        self.assertLess(context.index("Milestone 3"), context.index("Milestone 1"))
+        self.assertIn("parser", context)
+        self.assertNotIn("Milestone", self.cli("memory", "show"))
+        snapshot = flow.Project().home / "parser/notes/project-memory.md"
+        self.assertNotIn("Milestone", snapshot.read_text())
+        os.chdir(flow.Project().home / "parser/code")
+        with self.assertRaisesRegex(flow.Error, "from"):
+            self.cli("memory", "checkpoint", "Unverified worker claim")
+        self.assertNotIn("Unverified", path.read_text())
+
+    def test_invalid_or_unsafe_checkpoints_cannot_change_private_notes(self):
+        for text in [" ", "one\ntwo", "a" * 1001, "hidden\x1b"]:
+            with self.assertRaisesRegex(ValueError, "checkpoint"):
+                self.cli("memory", "checkpoint", text)
+        self.assertFalse((self.repo / ".rex").exists())
+        self.cli("memory", "init")
+        path = self.repo / ".rex/handoffs/coordinator.md"
+        path.symlink_to(self.repo / "shared")
+        with self.assertRaisesRegex(ValueError, "regular local file"):
+            self.cli("memory", "checkpoint", "Forbidden")
+        with self.assertRaisesRegex(ValueError, "regular local file"):
+            self.cli("memory", "show", "--coordinator")
+        self.assertIn("Cannot check project memory", self.cli("refresh"))
+        self.assertEqual((self.repo / "shared").read_text(), "start")
+        path.unlink()
+        path.write_text("Untrusted checkpoint")
+        flow.git(".", "add", "-f", str(path))
+        with self.assertRaisesRegex(ValueError, "tracked"):
+            self.cli("memory", "show", "--coordinator")
+        with self.assertRaisesRegex(ValueError, "tracked"):
+            self.cli("memory", "checkpoint", "Forbidden")
 
     def test_memory_is_local_preserved_and_refreshed_for_every_role(self):
         root = self.repo / ".rex"
