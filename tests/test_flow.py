@@ -66,7 +66,7 @@ class FlowTest(unittest.TestCase):
                     name=Path(self.tabs[block][0]).name, cwd=self.folders[block])))
             if args[4] == "format":
                 self.assertTrue(json.loads(args[5])["trim"])
-                ready = ("✻ Worked for 2m\n\n" + "─" * 40 + "\n❯\xa0\n" + "─" * 40 + "\n  ⏵⏵ accept edits on"
+                ready = ("✻ Worked for 2m\n\n" + "─" * 40 + "\n❯\xa0\n" + "─" * 40 + "\n  ⏵⏵ accept edits on (shift+tab to cycle)"
                          if Path(self.tabs[block][0]).name == "claude" else
                          "• Wrote the handoff.\n\n›\n\n  gpt-5.5 · 71% context left")
                 return json.dumps(dict(content=self.screens.get(block, ready), eof=True))
@@ -1574,16 +1574,25 @@ class FlowTest(unittest.TestCase):
                 ("no codex input prompt", "• Running tests\n  esc to interrupt"),
                 ("no codex input prompt", ""),
                 ("no codex input prompt", rule + "\n❯\n" + rule),
-                ("text touches the prompt line", "• Done.\n\n›\n  second line of a draft\n\n  footer"),
-                ("text touches the prompt line", "  Pick one\n›\n\n  footer"),
-                ("not at the bottom", "›\n\n" + "\n".join(f"  option {n}" for n in range(4))),
+                ("not an empty composer", "• Done.\n\n›\n  second line of a draft\n\n  71% context left"),
+                ("not an empty composer", "  Pick one\n›\n\n  71% context left"),
+                ("unrecognized text below", "• Done.\n\n›\n\n  unfinished draft\n\n  71% context left"),
+                ("unrecognized text below", "• Done.\n\n›\n\n\n\n  unfinished draft"),
+                ("unrecognized text below", "• Done.\n\n›\n\n  Delete the branch? Press y to confirm"),
+                ("unrecognized text below", "• Done.\n\n›"),
+                ("unrecognized text below", "›\n\n" + "\n".join(f"  option {n}" for n in range(4))),
                 ("holds text", "›\n\n• Reply\n\n› again"),
             ],
             "claude": [
                 ("holds text", f"{rule}\n❯ draft\n{rule}\n  ? for shortcuts"),
                 ("holds text", " Do you want to proceed?\n❯ 1. Yes\n  2. No\n\n Esc to cancel"),
-                ("no claude input prompt", "• Done.\n\n›\n\n  footer"),
-                ("text touches the prompt line", f"{rule}\n❯\n  continued draft\n{rule}"),
+                ("no claude input prompt", "• Done.\n\n›\n\n  71% context left"),
+                ("not an empty composer", f"{rule}\n❯\n  continued draft\n{rule}\n  ? for shortcuts"),
+                ("not an empty composer", f"{rule}\n❯\n\n  continued draft\n{rule}\n  ? for shortcuts"),
+                ("not an empty composer", "⏺ Done.\n\n❯\n\n  ? for shortcuts"),
+                ("not an empty composer", f"❯\n{rule}\n  ? for shortcuts"),
+                ("unrecognized text below", f"{rule}\n❯\n{rule}\n\n  Delete the branch? Press y to confirm"),
+                ("unrecognized text below", f"{rule}\n❯\n{rule}\n  ? for shortcuts\n  1 shell"),
             ],
         }
         for agent, screens in cases.items():
@@ -1605,7 +1614,98 @@ class FlowTest(unittest.TestCase):
         with patch.object(flow, "rex", side_effect=unreadable), self.assertRaisesRegex(flow.Error, "timeout"):
             self.cli("followup", "claude", "--note", "Cover empty input.")
         self.assertEqual(self.typed, [])
-        self.screens["pane-1"] = f"❯ earlier request\n\n⏺ Done.\n\n{rule}\n❯\xa0\n{rule}\n  ⏵⏵ accept edits on\n  1 shell"
+        self.screens["pane-1"] = f"❯ earlier request\n\n⏺ Done.\n\n{rule}\n❯\xa0\n{rule}\n\n  ⏵⏵ accept edits on (shift+tab to cycle) · esc to interrupt"
         with patch.object(flow, "FOLLOWUP_WAIT", 0):
             self.assertIn("received", self.cli("followup", "claude", "--note", "Cover empty input."))
         self.assertEqual([call[:3] for call in self.typed], [("send", "-b", "pane-1"), ("send-key", "-b", "pane-1")])
+
+    def test_reviewing_task_without_a_review_record_is_neither_merged_nor_reused(self):
+        self.reviewed("api", "CHANGES")
+        project = flow.Project()
+        del project.task("api")["review"]
+        project.save()
+        target = flow.head(self.repo)
+        row = self.agent_row("api")
+        self.assertFalse(row["available"])
+        self.assertIn("Missing, negative or stale review", row["reason"])
+        with self.assertRaisesRegex(flow.Error, "Missing, negative or stale review"):
+            self.cli("merge", "api")
+        with self.assertRaisesRegex(ValueError, "unavailable"):
+            self.cli("spawn", "client", "codex", "Follow up", "--reuse-from", "api")
+        self.assertEqual(flow.head(self.repo), target)
+        self.assertNotIn("client", flow.Project().tasks)
+
+    def test_follow_up_rechecks_status_after_its_slower_checks(self):
+        self.reviewed("api", "CHANGES")
+        self.receives = False
+        for quiet_reads in (1, 2):
+            reads = []
+
+            def busy_later(*args):
+                if args[3:5] == ("pane-0", "program_status"):
+                    reads.append(args)
+                    state = "idle" if len(reads) <= quiet_reads else "working"
+                    return json.dumps(dict(records=[dict(app="codex", state=state)]))
+                return self.rex(*args)
+            with patch.object(flow, "rex", side_effect=busy_later), patch.object(flow, "FOLLOWUP_WAIT", 0), \
+                    self.assertRaisesRegex(flow.Error, "codex is working. Nothing was typed"):
+                self.cli("followup", "api")
+            self.assertEqual(len(reads), 3)
+        self.assertEqual(self.typed, [])
+        self.assertNotIn("followups", flow.Project().task("api")["attempts"][0])
+
+    def test_only_the_worker_root_record_confirms_receipt(self):
+        self.reviewed("api", "CHANGES")
+        self.receives = False
+        transport = self.rex
+        for after_enter in ([dict(app="codex", id="child-1", state="working")],
+                            [dict(app="claude-code", state="working")],
+                            [dict(app="codex", state="idle"), dict(app="codex", id="child-1", state="working")]):
+            def answer(*args):
+                reply = transport(*args)
+                if args[0] == "send-key":
+                    self.status["pane-0"] = after_enter
+                return reply
+            with patch.dict(os.environ, {"REX_FLOW_MAX_ACTIVE": "1"}), patch.object(flow, "FOLLOWUP_WAIT", 0), \
+                    patch.object(flow, "rex", side_effect=answer):
+                with self.assertRaisesRegex(flow.Error, "unconfirmed: codex stayed (idle|without a status record)"):
+                    self.cli("followup", "api")
+                self.assertEqual(flow.Project().task("api")["attempts"][0]["followups"][-1]["state"], "ambiguous")
+                self.status["pane-0"] = [dict(app="codex", state="idle")]
+                self.assertEqual(flow.Project().free_slots(), 0)
+                self.cli("followup", "api", "--cancel")
+        self.assertEqual(len(self.typed), 6)
+
+    def test_merged_handoff_is_checked_byte_for_byte_and_old_records_by_text(self):
+        sha, _ = self.reviewed("api", "APPROVED")
+        self.cli("merge", "api")
+        handoff = flow.Project().home / "api/notes/handoff.md"
+        original = handoff.read_bytes()
+        self.assertTrue(self.agent_row("api")["available"])
+        handoff.write_bytes(original.replace(b"\n", b"\r\n"))
+        row = self.agent_row("api")
+        self.assertFalse(row["available"])
+        self.assertIn("changed after merge", row["reason"])
+        with self.assertRaisesRegex(ValueError, "unavailable"):
+            self.cli("spawn", "client", "codex", "Follow up", "--reuse-from", "api")
+        project = flow.Project()
+        del project.task("api")["handoff_sha256"]
+        project.save()
+        self.assertTrue(self.agent_row("api")["available"])
+        handoff.write_bytes(original + b"More.")
+        self.assertIn("changed after merge", self.agent_row("api")["reason"])
+
+    def test_worker_feedback_is_the_validated_review_snapshot(self):
+        sha, report = self.reviewed("api", "CHANGES")
+        validated = report.read_bytes()
+        read_bytes = Path.read_bytes
+
+        def replaced_after_read(path):
+            data = read_bytes(path)
+            if path == report:
+                report.write_text("incomplete")
+            return data
+        with patch.object(Path, "read_bytes", replaced_after_read), patch.object(flow, "FOLLOWUP_WAIT", 0):
+            self.assertIn("received", self.cli("followup", "api"))
+        self.assertEqual(report.read_text(), "incomplete")
+        self.assertEqual((flow.Project().home / "api/notes/feedback.md").read_bytes(), validated)

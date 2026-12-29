@@ -3,6 +3,7 @@
 from dataclasses import asdict, dataclass
 from datetime import datetime
 import json
+import re
 from pathlib import Path
 import time
 
@@ -74,15 +75,20 @@ def unsettled(records, provider):
     return None
 
 
-PROMPTS = {"claude": "❯", "codex": "›"}
+# Prompt mark, whether rules frame the composer, footer lines allowed below it and what they look like.
+COMPOSERS = {
+    "claude": ("❯", True, (0, 3), r"shift\+tab to cycle|\? for shortcuts|esc to interrupt"),
+    "codex": ("›", False, (1, 1), r"context left|\? for shortcuts|⏎ send"),
+}
 
 
 def prompt_problem(screen, provider):
     """Name why the visible screen does not end in one empty input prompt. None means it does.
 
-    Plain text cannot tell a placeholder suggestion from a typed draft, so both are refused."""
+    Plain text cannot tell a placeholder suggestion from a typed draft, so both are refused.
+    Every line near the prompt must be a known part of the provider's composer."""
     lines = [line.rstrip() for line in screen.rstrip().splitlines()][-12:]
-    mark = PROMPTS[provider]
+    mark, framed, (fewest, most), footer = COMPOSERS[provider]
     found = [i for i, line in enumerate(lines) if line.startswith(mark)]
     if not found:
         return f"no {provider} input prompt at the bottom of the screen"
@@ -90,13 +96,22 @@ def prompt_problem(screen, provider):
     if lines[row] != mark:
         return "the prompt holds text, a suggestion or a menu choice"
 
-    def spacer(line):
-        return not line.strip("─━ ")
-    if (row and not spacer(lines[row-1])) or not all(spacer(line) for line in lines[row+1:row+2]):
-        return "text touches the prompt line"
-    if sum(1 for line in lines[row+1:] if not spacer(line)) > 3:
-        return "the prompt is not at the bottom of the screen"
+    def edge(line):
+        return bool(line) and not line.strip("─") if framed else not line
+    below = lines[row+1:]
+    if (row and not edge(lines[row-1])) or (framed and not row) or (below and not edge(below[0])) \
+            or (framed and not below):
+        return "the lines around the prompt are not an empty composer"
+    rest = [line for line in below[1:] if line.strip()]
+    if not fewest <= len(rest) <= most or not all(re.search(footer, line) for line in rest):
+        return "unrecognized text below the prompt"
     return None
+
+
+def root_state(records, provider):
+    """State of the provider's own root record. A child or another program never stands in for it."""
+    root = next((r for r in reported_by(records, provider) if not r.get("id")), None)
+    return root.get("state") if root else None
 
 
 def activity(records, provider):

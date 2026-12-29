@@ -463,10 +463,16 @@ def first_line(path):
     return (read(path).split("\n", 1)[0]).strip()
 
 
-def verdict(path, sha=None):
-    """Return APPROVED or CHANGES only for a complete report, optionally about one commit."""
+def read_bytes(path):
     path = local_file(Path(path))
-    marker, _, body = (path.read_bytes() if path.is_file() else b"").partition(b"\n")
+    return path.read_bytes() if path.is_file() else b""
+
+
+def verdict(path, sha=None, data=None):
+    """Return APPROVED or CHANGES only for a complete report, optionally about one commit.
+
+    Pass data to judge bytes already read, so the caller acts on what was validated."""
+    marker, _, body = (read_bytes(path) if data is None else data).partition(b"\n")
     match = VERDICT.fullmatch(marker.strip())
     if not match or not body.strip() or (sha and match[2].decode() != sha):
         return None
@@ -601,8 +607,8 @@ class Project:
 
     def check_approval(self, task, sha, data):
         """Accept only an approval of this commit and of these exact handoff bytes."""
-        name, r = task["id"], task["review"]
-        if r["agent"] == task["agent"] or sha != r["sha"] or verdict(r["file"], sha) != "APPROVED":
+        name, r = task["id"], task.get("review")
+        if not r or r["agent"] == task["agent"] or sha != r["sha"] or verdict(r["file"], sha) != "APPROVED":
             raise Error("Missing, negative or stale review. Review the current commit first.")
         if "handoff_sha256" not in r:
             raise Error("This approval does not record which handoff it covered. "
@@ -616,12 +622,17 @@ class Project:
         """Return the handoff text for reuse or integration after checking what vouches for it."""
         if data is None:
             data = self.handoff_bytes(task, sha)
-        if task["state"] != "merged" and task.get("review"):
+        merged = task["state"] == "merged"
+        if not merged and (task["state"] == "reviewing" or task.get("review")):
             self.check_approval(task, sha, data)
-        # Merged records hash the text as Python reads it. Keep that format for old tasks.
         report = io.TextIOWrapper(io.BytesIO(data)).read()
-        digest = hashlib.sha256(report.encode()).hexdigest()
-        if task.get("handoff_hash", digest) != digest:
+        if merged and "handoff_sha256" in task:
+            intact = task["handoff_sha256"] == hashlib.sha256(data).hexdigest()
+        else:
+            # Older merged records hold only a hash of the text as Python reads it.
+            digest = hashlib.sha256(report.encode()).hexdigest()
+            intact = task.get("handoff_hash", digest) == digest
+        if not intact:
             raise Error("Handoff changed after merge.")
         return report
 
@@ -1056,9 +1067,9 @@ class Project:
         while True:
             try:
                 status = json.loads(rex("block", "call", "-b", block, "program_status"))
-                state, _ = inventory.activity(inventory.records(status), agent)
+                state = inventory.root_state(inventory.records(status), agent) or "without a status record"
             except FAILURES:
-                state = "unknown"
+                state = "unreadable"
             if state in ("working", "blocked") or time.monotonic() >= deadline:
                 break
             time.sleep(FOLLOWUP_POLL)
@@ -1112,9 +1123,9 @@ class Project:
         if len(note) > 12000 or "\0" in note:
             raise Error("Keep the note under 12000 characters.")
         r = t.get("review")
-        feedback = None
-        if r and verdict(r["file"], r["sha"]):
-            feedback = local_file(Path(r["file"])).read_bytes()
+        feedback = read_bytes(r["file"]) if r else None
+        if r and not verdict(r["file"], r["sha"], feedback):
+            feedback = None
         if feedback is None and not note:
             raise Error("No completed review and no --note. There is nothing to send.")
         digest = hashlib.sha256((feedback or b"") + b"\0" + note.encode()).hexdigest()
@@ -1170,7 +1181,13 @@ class Project:
                    "first line READY and the new full git rev-parse HEAD, followed by checks and outcomes.")
         if not message.isprintable():
             raise Error("The notes path contains control characters. Nothing was typed.")
-        # Status can report idle over a draft, a suggestion or a dialog. Read the screen last.
+        # The capacity scan and file writes took time. Status can also report idle over a draft,
+        # a suggestion or a dialog. Read the status again, then the screen, last.
+        status = json.loads(rex("block", "call", "-b", block, "program_status"))
+        reason = inventory.unsettled(inventory.records(status), worker["agent"])
+        if reason:
+            raise Error(f"The {name} worker in block {block} stopped being idle during the checks: {reason}. "
+                        "Nothing was typed.")
         reason = inventory.prompt_problem(controls.output(rex, block), worker["agent"])
         if reason:
             raise Error(f"The {name} worker in block {block} does not show an empty input prompt: {reason}. "
@@ -1206,7 +1223,8 @@ class Project:
         git(self.root, "merge-tree", "--write-tree", "--quiet", "HEAD", sha)
         git(self.root, "merge", "--no-edit", sha)
         git(self.root, "merge-base", "--is-ancestor", sha, "HEAD")
-        t.update(state="merged", merged=sha, handoff_hash=digest)
+        t.update(state="merged", merged=sha, handoff_hash=digest,
+                 handoff_sha256=hashlib.sha256(evidence).hexdigest())
         self.save()
         print(f"Merged {sha[:12]} into {self.data['branch']} locally. Verify integration before running the next wave.")
 
