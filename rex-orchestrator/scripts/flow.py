@@ -5,6 +5,7 @@ import argparse
 import contextlib
 import fcntl
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from uuid import uuid4
 
 import council
 import conversations
@@ -53,6 +55,11 @@ REFRESH = ("Before each project task or follow-up, run ~/.local/bin/rex-flow ref
 ROUTING = (f"{REFRESH} Before a change or design decision, inspect rex-flow agents --json and use "
            "rex-flow decide --json with the current delegation policy. Follow its strategy. "
            "Direct means do the work here without starting a worker. ")
+
+
+VERDICT = re.compile(rb"(APPROVED|CHANGES) ([0-9a-f]{40,64})")
+FOLLOWUP_WAIT = 20
+FOLLOWUP_POLL = 0.5
 
 
 class Error(Exception):
@@ -456,6 +463,16 @@ def first_line(path):
     return (read(path).split("\n", 1)[0]).strip()
 
 
+def verdict(path, sha=None):
+    """Return APPROVED or CHANGES only for a complete report, optionally about one commit."""
+    path = local_file(Path(path))
+    marker, _, body = (path.read_bytes() if path.is_file() else b"").partition(b"\n")
+    match = VERDICT.fullmatch(marker.strip())
+    if not match or not body.strip() or (sha and match[2].decode() != sha):
+        return None
+    return match[1].decode()
+
+
 def atomic_json(path, data):
     with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as out:
         json.dump(data, out, indent=2, ensure_ascii=False)
@@ -573,12 +590,36 @@ class Project:
         print("Plan saved. If dispatch stops, use status and run to launch remaining queued tasks.")
         self.run(new.values(), inventory)
 
-    def worker_report(self, task, sha):
+    def handoff_bytes(self, task, sha):
+        """Read the worker report once. Digest, copy and quote these bytes, never a second read."""
         path = local_file(self.notes(task) / "handoff.md")
-        report = read(path)
-        marker, _, body = report.partition("\n")
-        if marker.strip() != "READY " + sha or not body.strip():
+        data = path.read_bytes() if path.is_file() else b""
+        marker, _, body = data.partition(b"\n")
+        if marker.strip() != ("READY " + sha).encode() or not body.strip():
             raise Error(f"Expected READY {sha} and verification evidence in {path}")
+        return data
+
+    def check_approval(self, task, sha, data):
+        """Accept only an approval of this commit and of these exact handoff bytes."""
+        name, r = task["id"], task["review"]
+        if r["agent"] == task["agent"] or sha != r["sha"] or verdict(r["file"], sha) != "APPROVED":
+            raise Error("Missing, negative or stale review. Review the current commit first.")
+        if "handoff_sha256" not in r:
+            raise Error("This approval does not record which handoff it covered. "
+                        f"Run review {name} for a review bound to the current evidence.")
+        copy = local_file(Path(r["file"]).parent / "handoff.md")
+        if (r["handoff_sha256"] != hashlib.sha256(data).hexdigest() or not copy.is_file()
+                or copy.read_bytes() != data):
+            raise Error(f"Handoff changed after review. Run review {name} to review the current evidence.")
+
+    def bound_report(self, task, sha, data=None):
+        """Return the handoff text for reuse or integration after checking what vouches for it."""
+        if data is None:
+            data = self.handoff_bytes(task, sha)
+        if task["state"] != "merged" and task.get("review"):
+            self.check_approval(task, sha, data)
+        # Merged records hash the text as Python reads it. Keep that format for old tasks.
+        report = io.TextIOWrapper(io.BytesIO(data)).read()
         digest = hashlib.sha256(report.encode()).hexdigest()
         if task.get("handoff_hash", digest) != digest:
             raise Error("Handoff changed after merge.")
@@ -594,7 +635,8 @@ class Project:
             pane = "unknown" if live is None or not block else ("open" if block in live else "closed")
             row = dict(task=task["id"], agent=worker["agent"], goal=task["goal"], state=task["state"],
                        decision=worker.get("decision"), planned_files=task.get("files", []),
-                       started=worker["started"], pane=pane, block=block, available=False, files=[],
+                       started=worker["started"], pane=pane, block=block, available=False, reviewed=False,
+                       files=[],
                        context=None, reason="Continue the existing task or wait for integration.")
             rows.append(row)
             if task.get("pending_handoff") or task["state"] not in ("merged", "dispatched", "reviewing"):
@@ -609,14 +651,14 @@ class Project:
                         continue
                     sha = self.checked_head(task)
                     review = task.get("review")
-                    if review:
-                        marker, _, body = read(local_file(Path(review["file"]))).partition("\n")
-                        if review["sha"] != sha or marker.strip() != "APPROVED " + sha or not body.strip():
-                            row["reason"] = "Review is pending, stale or requests changes."
-                            continue
+                    if review and (review["sha"] != sha or verdict(review["file"], sha) != "APPROVED"):
+                        row["reason"] = "Review is pending, stale or requests changes."
+                        continue
                     git(self.root, "merge-base", "--is-ancestor", task["base"], "HEAD")
-                    reason = "Ready but unmerged. Reuse knowledge only. Queue code dependencies with after."
-                self.worker_report(task, sha)
+                    reason = ("Approved but unmerged." if review else "Ready, unreviewed and unmerged.") + \
+                        " Reuse knowledge only. Queue code dependencies with after."
+                self.bound_report(task, sha)
+                row["reviewed"] = task["state"] == "merged" or bool(task.get("review"))
                 paths = git(self.root, "diff", "--name-only", "-z", task["base"], sha)
                 session = worker_context.conversation(worker, task["id"])
                 row.update(available=True, commit=sha, files=paths.rstrip("\0").split("\0") if paths else [],
@@ -708,7 +750,7 @@ class Project:
                 source = sources.get(choice["source"])
                 if source:
                     prior = self.task(source["task"])
-                    context = worker_context.continuity(prior, source, self.worker_report(prior, source["commit"]))
+                    context = worker_context.continuity(prior, source, self.bound_report(prior, source["commit"]))
             except (Error, ValueError, OSError) as exc:
                 print(f"{name} is still queued. {exc}", file=sys.stderr)
                 skipped = True
@@ -747,7 +789,7 @@ class Project:
         if sha == task["base"]:
             raise Error("Commit the task changes before review.")
         git(work, "merge-base", "--is-ancestor", task["base"], sha)
-        self.worker_report(task, sha)
+        self.handoff_bytes(task, sha)
         return sha
 
     def transfer(self, task, agent, note, attempt):
@@ -773,7 +815,8 @@ class Project:
         local_file(notes / filename).write_text(text)
         return path
 
-    def launch(self, task, session, agent, review_sha=None, note="", transfer=None, decision=None, parent_id=None):
+    def launch(self, task, session, agent, review_sha=None, note="", transfer=None, decision=None, parent_id=None,
+               evidence=None):
         name = task["id"]
         folder = self.home / name
         worker_notes = self.notes(task)
@@ -788,7 +831,7 @@ class Project:
             self.save()
             git(self.root, "worktree", "add", "--detach", str(work), review_sha)
             task.pop("preparing_review")
-            shutil.copyfile(worker_notes / "handoff.md", notes / "handoff.md")
+            (notes / "handoff.md").write_bytes(evidence)
             output = notes / "review.md"
             instructions = (
                 f"Independently inspect git diff {task['base']}..{review_sha}. "
@@ -796,7 +839,8 @@ class Project:
                 f"Do not edit or commit code. Write {output} with first line APPROVED {review_sha} "
                 f"or CHANGES {review_sha}, then findings with file locations, checks and residual risks."
             )
-            task["review"] = {"sha": review_sha, "file": str(output), "agent": agent}
+            task["review"] = {"sha": review_sha, "file": str(output), "agent": agent,
+                              "handoff_sha256": hashlib.sha256(evidence).hexdigest()}
         else:
             role = "worker"
             work, notes = self.work(task), worker_notes
@@ -853,6 +897,8 @@ class Project:
                  f"Goal: {task['goal']}\n{note}")
         run = dict(agent=agent, role=role, cwd=str(work), output=str(output),
                    pstack=workflow, started=int(time.time()))
+        if review_sha:
+            run.update(review_sha=review_sha, handoff_sha256=task["review"]["handoff_sha256"])
         if role == "worker":
             task["decision"] = decision
             run["decision"] = decision
@@ -941,10 +987,20 @@ class Project:
         if not shutil.which(agent):
             raise Error(f"{agent} is missing from PATH.")
         sha = self.checked_head(t) if reviewing else None
+        evidence = self.handoff_bytes(t, sha) if reviewing else None
         session = session_id()
         live = live_blocks()
-        for run in t["attempts"]:
-            if run.get("block") in live and (not reviewing or run["role"] == "reviewer"):
+        if reviewing and self.review_exists(t, sha, evidence, live, args.new):
+            return
+        for number, run in enumerate(t["attempts"], 1):
+            if reviewing:
+                reason = self.reviewer_busy(run) if run["role"] == "reviewer" and run.get("block") in live else None
+                if reason:
+                    raise Error(
+                        f"Review attempt {number} ({run['agent']}, launch {run.get('launch_id', 'unrecorded')}, "
+                        f"block {run['block']}, session {run.get('rex_session', 'unrecorded')}) blocks a new "
+                        f"review: {reason}. Wait for it or inspect that terminal. No new agent started.")
+            elif run.get("block") in live:
                 if handing_off:
                     t["pending_handoff"] = {"to": agent, "note": note}
                     self.save()
@@ -956,10 +1012,171 @@ class Project:
             raise Error("Concurrency limit reached. Retry when a slot opens.")
         self.prepare_memory()
         if reviewing:
-            self.launch(t, session, agent, sha)
+            self.launch(t, session, agent, sha, evidence=evidence)
         else:
             decision, parent_id = self.retry_context(t, agent, handing_off or args.fresh)
             self.launch(t, session, agent, note=note, transfer=transfer, decision=decision, parent_id=parent_id)
+
+    def review_exists(self, t, sha, evidence, live, new):
+        """Answer a repeated request with the review that already covers this commit and handoff."""
+        r, latest = t.get("review"), t["attempts"][-1]
+        if (new or t["state"] != "reviewing" or not r or latest["role"] != "reviewer" or r["sha"] != sha
+                or r.get("handoff_sha256") != hashlib.sha256(evidence).hexdigest()):
+            return False
+        result = verdict(r["file"], sha)
+        if not result and latest.get("block") not in live:
+            return False
+        print(f"Review attempt {len(t['attempts'])} by {r['agent']} already covers commit {sha[:12]} and this "
+              f"handoff: {result or 'pending'}. Launch {latest.get('launch_id', 'unrecorded')}, session "
+              f"{latest.get('rex_session', 'unrecorded')}. No new agent started. "
+              f"Use review {t['id']} --new for another review of the same evidence.")
+        return True
+
+    def reviewer_busy(self, run):
+        """Name why an open reviewer terminal still holds the review. None means it finished and is quiet."""
+        if runtime.exit_status(run) is not None:
+            return None
+        if not verdict(run["output"], run.get("review_sha")):
+            return "its verdict is missing or incomplete"
+        try:
+            status = json.loads(rex("block", "call", "-b", run["block"], "program_status"))
+            return inventory.unsettled(inventory.records(status), run["agent"])
+        except FAILURES as exc:
+            return f"its status is unavailable ({exc})"
+
+    def followup(self, args):
+        """Type one pointer to saved notes into the task's own idle worker. Never resend or close it."""
+        with self.locked():
+            sent = self.send_followup(args)
+        if not sent:
+            return
+        block, agent, token = sent
+        # Other commands may run while the worker picks the message up. The reservation holds the slot.
+        deadline = time.monotonic() + FOLLOWUP_WAIT
+        while True:
+            try:
+                status = json.loads(rex("block", "call", "-b", block, "program_status"))
+                state, _ = inventory.activity(inventory.records(status), agent)
+            except FAILURES:
+                state = "unknown"
+            if state in ("working", "blocked") or time.monotonic() >= deadline:
+                break
+            time.sleep(FOLLOWUP_POLL)
+        with self.locked():
+            worker = worker_context.last_worker(self.task(args.id))
+            record = worker["followups"][-1]
+            if record["id"] != token or record["state"] != "reserved":
+                raise Error("The follow-up record changed while waiting. Check status before acting.")
+            if state not in ("working", "blocked"):
+                self.unconfirmed(args.id, worker, record, f"{agent} stayed {state} for {FOLLOWUP_WAIT} seconds")
+            record.update(state="delivered", observed=state)
+            self.save()
+            print(f"{args.id} → follow-up {len(worker['followups'])} received. {agent} is {state}."
+                  + (" It needs attention. Inspect its terminal." if state == "blocked" else ""))
+
+    def unconfirmed(self, name, worker, record, reason):
+        record["state"] = "ambiguous"
+        self.save()
+        shown = f"Show it with attach {name}."
+        try:
+            shown = controls.control(self, worker["rex_session"], rex, "attach",
+                                     worker.get("launch_id") or worker["block"], os.environ.get("REX_BLOCK"))
+        except (*FAILURES, KeyError):
+            pass
+        raise Error(f"Receipt of the follow-up to {name} is unconfirmed: {reason}. Block {worker['block']}. "
+                    f"{shown} Nothing was resent and the worker process is untouched. Read the pane. "
+                    f"The slot stays reserved until followup {name} --cancel.")
+
+    def send_followup(self, args):
+        t = self.task(args.id)
+        name, worker = t["id"], worker_context.last_worker(t)
+        if not worker:
+            raise Error("This task has no worker attempt. Use run for queued tasks.")
+        history = worker.get("followups", [])
+        last = history[-1] if history else {}
+        open_request = last.get("state") in ("reserved", "ambiguous")
+        if args.cancel:
+            if open_request:
+                last["state"] = "withdrawn"
+                self.save()
+            print("No follow-up reservation is held. Nothing was typed or closed. Read the worker pane "
+                  "to learn whether the earlier message arrived before sending another.")
+            return None
+        if open_request:
+            raise Error(f"Follow-up {len(history)} to {name} has no confirmed receipt. Read block "
+                        f"{worker.get('block')} first (attach {name}). Nothing is resent automatically. "
+                        f"After checking, release it with followup {name} --cancel.")
+        note = args.note.strip()
+        if len(note) > 12000 or "\0" in note:
+            raise Error("Keep the note under 12000 characters.")
+        r = t.get("review")
+        feedback = None
+        if r and verdict(r["file"], r["sha"]):
+            feedback = local_file(Path(r["file"])).read_bytes()
+        if feedback is None and not note:
+            raise Error("No completed review and no --note. There is nothing to send.")
+        digest = hashlib.sha256((feedback or b"") + b"\0" + note.encode()).hexdigest()
+        if last.get("state") == "delivered" and last.get("digest") == digest:
+            print(f"Follow-up {len(history)} already delivered this feedback to {name}. Nothing was sent.")
+            return None
+
+        if t["state"] not in ("dispatched", "reviewing") or t.get("pending_handoff"):
+            raise Error("Follow-up needs a dispatched or reviewed task with no pending handoff.")
+        session = runtime.target(rex, session_id())
+        block, work, notes = worker.get("block"), self.work(t), self.notes(t)
+        if not block or worker.get("rex_session", session) != session:
+            raise Error(f"The {name} worker is recorded in session {worker.get('rex_session', 'unknown')}, "
+                        "not this one. Nothing was typed.")
+        panes = runtime.blocks(rex, session)
+        pane = panes.get(block)
+        if not pane:
+            raise Error(f"The {name} worker terminal {block} is not in this session. Use resume {name} "
+                        "if it closed. Nothing was typed.")
+        owners = [run for run in t["attempts"] if run["role"] == "worker" and run.get("block") in panes]
+        if (worker["agent"] != t["agent"] or owners != [worker] or worker["cwd"] != str(work)
+                or block == os.environ.get("REX_BLOCK") or runtime.exit_status(worker) is not None
+                or (worker.get("label") and pane.get("label") != worker["label"])
+                or git(work, "symbolic-ref", "--short", "HEAD") != t["branch"]):
+            raise Error(f"Block {block} is not the single live {t['agent']} owner of {work} on {t['branch']}. "
+                        "Inspect it. Nothing was typed.")
+        program = runtime.foreground(json.loads(rex("block", "call", "-b", block, "process")))
+        cwd = program.get("cwd")
+        if program.get("name") != worker["agent"] or not cwd or Path(cwd).resolve() != work.resolve():
+            raise Error(f"Block {block} runs {program.get('name') or 'an unknown program'} in "
+                        f"{cwd or 'an unknown folder'}, expected {worker['agent']} in {work}. Nothing was typed.")
+        status = json.loads(rex("block", "call", "-b", block, "program_status"))
+        reason = inventory.unsettled(inventory.records(status), worker["agent"])
+        if not reason and time.time() - worker["started"] < 15:
+            reason = "it started less than 15 seconds ago"
+        if reason:
+            raise Error(f"The {name} worker in block {block} is not verified idle at its prompt: {reason}. "
+                        "Nothing was typed.")
+        if not self.free_slots():
+            raise Error("Concurrency limit reached. A follow-up puts an idle worker back to work. "
+                        "Retry when a slot opens. Nothing was typed.")
+
+        number = len(history) + 1
+        sources = []
+        if feedback is not None:
+            local_file(notes / "feedback.md").write_bytes(feedback)
+            sources.append(str(notes / "feedback.md"))
+        if note:
+            local_file(notes / f"followup-{number}.md").write_text(note + "\n")
+            sources.append(str(notes / f"followup-{number}.md"))
+        message = (f"Rex follow-up {number} · {name}: read {' and '.join(sources)}. Address it on {t['branch']} "
+                   f"in this checkout, verify, commit your own work, then rewrite {notes / 'handoff.md'} with "
+                   "first line READY and the new full git rev-parse HEAD, followed by checks and outcomes.")
+        if not message.isprintable():
+            raise Error("The notes path contains control characters. Nothing was typed.")
+        record = dict(id=uuid4().hex, state="reserved", at=int(time.time()), digest=digest, message=message)
+        worker["followups"] = [*history, record]
+        self.save()
+        try:
+            rex("send", "-b", block, message)
+            rex("send-key", "-b", block, "enter")
+        except FAILURES as exc:
+            self.unconfirmed(name, worker, record, f"Rex did not confirm the input ({exc})")
+        return block, worker["agent"], record["id"]
 
     def merge(self, name):
         t = self.task(name)
@@ -969,18 +1186,15 @@ class Project:
         if t["state"] != "reviewing":
             raise Error("A completed review is required.")
         sha = self.checked_head(t)
-        r = t["review"]
-        report = Path(r["file"])
-        if (r["agent"] == t["agent"] or sha != r["sha"] or first_line(report) != "APPROVED " + sha
-                or not read(report).partition("\n")[2].strip()):
-            raise Error("Missing, negative or stale review. Review the current commit first.")
+        evidence = self.handoff_bytes(t, sha)
+        report = self.bound_report(t, sha, evidence)
         clean(self.root)
         snapshot = Path(t["attempts"][-1]["cwd"])
         if head(snapshot) != sha:
             raise Error("The review checkout moved. Review the exact task commit again.")
         clean(snapshot)
         git(self.root, "merge-base", "--is-ancestor", t["base"], "HEAD")
-        digest = hashlib.sha256(read(local_file(self.notes(t) / "handoff.md")).encode()).hexdigest()
+        digest = hashlib.sha256(report.encode()).hexdigest()
         self.memory.check_merge(git, t["base"], sha)
         git(self.root, "merge-tree", "--write-tree", "--quiet", "HEAD", sha)
         git(self.root, "merge", "--no-edit", sha)
@@ -1155,7 +1369,7 @@ class Project:
                         selected.placement != "closed" or run.get("rex_session") != session or
                         run["block"] in live_blocks()):
                     raise Error("Resume requires a confirmed closed attempt.")
-                args = parser().parse_args(["review" if role == "reviewer" else "resume", task])
+                args = parser().parse_args(["review", task, "--new"] if role == "reviewer" else ["resume", task])
                 import io
                 with contextlib.redirect_stdout(io.StringIO()):
                     self.retry(args)
@@ -1278,8 +1492,16 @@ def parser():
             cmd.add_argument("--note", default="")
         if action == "resume":
             cmd.add_argument("--fresh", action="store_true", help="Use the existing checkout and notes only")
+        if action == "review":
+            cmd.add_argument("--new", action="store_true",
+                             help="Start another review even if one covers this commit and handoff")
         if action == "handoff":
             cmd.add_argument("--cancel", action="store_true", help="Withdraw a pending transfer without closing tabs")
+    nudge = sub.add_parser("followup", help="Send saved review feedback or a note to the task's idle worker")
+    nudge.add_argument("id")
+    nudge.add_argument("--note", default="")
+    nudge.add_argument("--cancel", action="store_true",
+                       help="Release an unconfirmed follow-up after reading the pane. Types nothing")
     for cmd in (single, multi, queued, start, again, *(sub.choices[k] for k in ("resume", "handoff", "review"))):
         placement = cmd.add_mutually_exclusive_group()
         placement.add_argument("--background", dest="launch_mode", action="store_const", const="background",
@@ -1339,6 +1561,8 @@ def execute(args):
                                    getattr(args, "anchor", None) or os.environ.get("REX_BLOCK"),
                                    confirmed=getattr(args, "confirm", None)))
         return
+    if args.action == "followup":
+        return project.followup(args)
     if args.action in ("spawn", "run"):
         choice = {"reuse_from": args.reuse_from} if hasattr(args, "reuse_from") else {}
         if args.reason is not None:

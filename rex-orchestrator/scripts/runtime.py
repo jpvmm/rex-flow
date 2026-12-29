@@ -154,6 +154,11 @@ def limit():
     return int(value)
 
 
+def reserved(run):
+    """A follow-up holds its slot until receipt is confirmed or the request is withdrawn."""
+    return (run.get("followups") or [{}])[-1].get("state") in ("reserved", "ambiguous")
+
+
 def capacity(project, rex, active_blocks, errors):
     from inventory import activity, records
     available = limit()
@@ -173,6 +178,6 @@ def capacity(project, rex, active_blocks, errors):
         except errors:
             state = "unknown"
         if state not in ("idle", "done") or (
-                state == "idle" and time.time()-run["started"] < 15):
+                state == "idle" and time.time()-run["started"] < 15) or reserved(run):
             available -= 1
     return max(available, 0)

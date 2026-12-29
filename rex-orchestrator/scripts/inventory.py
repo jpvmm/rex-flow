@@ -55,9 +55,27 @@ def records(response):
     return rows
 
 
-def activity(records, provider):
+def reported_by(records, provider):
     aliases = {"claude", "claude-code"} if provider == "claude" else {provider}
-    matches = [r for r in (records or []) if (r.get("effective_app") or r.get("app")) in aliases]
+    return [r for r in (records or []) if (r.get("effective_app") or r.get("app")) in aliases]
+
+
+def unsettled(records, provider):
+    """Name why this terminal may still act. None needs a quiet provider root and no contrary record."""
+    root = next((r for r in reported_by(records, provider) if not r.get("id")), None)
+    if not root:
+        return f"no {provider} status record"
+    if root.get("state") not in ("idle", "done"):
+        return f"{provider} is {root.get('state') or 'unknown'}"
+    for row in records:
+        if row is not root and row.get("state") not in ("idle", "done"):
+            name = row.get("id") or row.get("effective_app") or row.get("app") or "unnamed"
+            return f"child {name} is {row.get('state') or 'unknown'}"
+    return None
+
+
+def activity(records, provider):
+    matches = reported_by(records, provider)
     if not matches:
         return "unknown", 0
     root = next((r for r in matches if not r.get("id")), None)

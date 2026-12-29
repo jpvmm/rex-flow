@@ -60,7 +60,7 @@ With the optional shortcuts installed, focus the coordinator and press **Ctrl+Cm
 | Enter | Show a detached terminal below the monitor or focus an existing pane |
 | Esc | Hide the selected terminal from the monitor that attached it |
 | L | Inspect a snapshot of terminal output. Use Esc to return |
-| R | Confirm a new attempt for the latest closed worker or reviewer |
+| R | Confirm a new attempt for the latest closed worker or reviewer. A review started here is always a new one |
 | X | Confirm stopping a managed background terminal |
 | H | Toggle history, including older completions |
 | Q | Close the monitor and leave the agents running |
@@ -71,9 +71,9 @@ The panel scopes Rex Flow terminals to this project and Rex session. It also lis
 
 Rex events wake the monitor. It also checks managed state about every four seconds and native sources about every ten seconds. After five minutes, completed entries move into history. When nothing is active, the panel shows recent completions. A private per-session history stores up to 256 changes in agent metadata. A completion or an exit never counts as approval. If a provider has no status after 25 seconds, inspect its terminal for startup or permission prompts.
 
-The launcher admits up to four active managed attempts per project by default. Set `REX_FLOW_MAX_ACTIVE` to a number from 1 to 128 to adjust this dispatch limit. Starting, blocked and unknown attempts occupy slots. Completed and established idle sessions can stay open. Ask the coordinator to run the next wave or continue the council as capacity frees up. Native sessions have their own lifecycle.
+The launcher admits up to four active managed attempts per project by default. Set `REX_FLOW_MAX_ACTIVE` to a number from 1 to 128 to adjust this dispatch limit. Starting, blocked and unknown attempts occupy slots. Completed and established idle sessions can stay open. A follow-up to an idle worker holds a slot until receipt is confirmed or withdrawn. Ask the coordinator to run the next wave or continue the council as capacity frees up. Native sessions have their own lifecycle.
 
-For explicit CLI use, `--background` and `--tab` select placement for spawn, parallel, run, resume, review, handoff and council start or continue. Queued work retains its original mode. Use `monitor --json` or the `activity` field of `status --json` for a snapshot. Offline status does not contact providers. The commands `attach`, `detach`, `logs` and `stop` take a task ID, a council member such as `design:critic`, or a launch ID. Attach and detach use the current terminal or an explicit `--anchor BLOCK`. Stop requires `--confirm LAUNCH_ID`. Use `monitor --beside BLOCK` to add the monitor to an existing coordinator.
+For explicit CLI use, `--background` and `--tab` select placement for spawn, parallel, run, resume, review, handoff and council start or continue. A follow-up uses the worker's existing terminal. Queued work retains its original mode. Use `monitor --json` or the `activity` field of `status --json` for a snapshot. Offline status does not contact providers. The commands `attach`, `detach`, `logs` and `stop` take a task ID, a council member such as `design:critic`, or a launch ID. Attach and detach use the current terminal or an explicit `--anchor BLOCK`. Stop requires `--confirm LAUNCH_ID`. Use `monitor --beside BLOCK` to add the monitor to an existing coordinator.
 
 ### Agent permissions
 
@@ -119,7 +119,7 @@ Before assigning each task, the coordinator checks the project's workers, includ
 | Related new task | The coordinator selects a finished worker from the same provider. The new worker forks its conversation when identifiable and receives a copy of its handoff. If no conversation ID is available, only the handoff and changed paths carry over. |
 | Independent work | A fresh worker starts with the project memory and its own brief. Reviewers and council members always start independently. |
 
-New tasks keep separate terminals, branches and worktrees. A finished worker can share knowledge before a merge. A task that needs the actual code waits for integration through `after`. The launcher checks the worker's handoff against its commit and excludes pending transfers, incomplete work and unresolved reviews.
+New tasks keep separate terminals, branches and worktrees. A finished worker can share knowledge before a merge. A task that needs the actual code waits for integration through `after`. The launcher checks the worker's handoff against its commit and excludes pending transfers, incomplete work and unresolved reviews. An approved worker is reusable only while its handoff is byte-for-byte the one the reviewer received. Ready work that nobody reviewed can still share knowledge. Its context is marked unreviewed and `agents --json` reports `reviewed: false`.
 
 A fork can inherit private conversation context within the same provider. The launcher uses a dedicated Claude session ID or looks up a unique Codex CLI thread ID for the exact worker checkout, launch time and brief prefix in the local index. It never selects the latest chat. Missing or incompatible indexes fall back to notes. If the provider has deleted a session, the coordinator can retry with `resume ID --fresh` once the failed tab closes.
 
@@ -163,8 +163,25 @@ If a previous terminal is open, the request stays pending until that terminal cl
 
 1. The [coordinator](rex-orchestrator/SKILL.md) turns the goal into tasks. Each worker starts from the current committed HEAD on a unique `rex/<id>` branch. A new plan launches only its own ready tasks.
 2. Workers record verification in a handoff. Closing a tab does not mark a task complete. Resume keeps the task's worktree and notes.
-3. A reviewer checks a separate detached checkout. Local merge requires an explicit request, a clean target and worktrees, matching commit IDs in the handoff and approval, and a successful conflict check. Rerun integration tests after merging.
+3. A reviewer checks a separate detached checkout. The review records the commit and a SHA-256 digest of the handoff bytes copied for the reviewer. Local merge requires an explicit request, a clean target and worktrees, matching commit IDs in the handoff and approval, an unchanged handoff and a successful conflict check. Rerun integration tests after merging.
 4. Tasks with dependencies wait until their prerequisites are merged. Ask the coordinator to launch the next wave. It never pushes or publishes changes as part of integration.
+
+### Review loop
+
+> Send the review findings back to the login worker, then review the fix.
+
+Reviewer and worker terminals can stay open through the loop. Nothing is closed to make room.
+
+| Request | What the launcher does |
+| --- | --- |
+| `review ID` again for the same commit and handoff | Reports the existing review. Starts nothing. `--new` asks for another review of the same evidence. |
+| `review ID` after a new commit or an edited handoff | Starts one new review. Every open earlier reviewer must have a complete verdict and an idle or done provider with no working, blocked, failed or unknown child. A refusal names the attempt, launch ID, block, session and reason. |
+| `followup ID` | Copies the completed review to the worker's `feedback.md` and types one line pointing to it into the worker's own terminal. `--note` adds instructions, saved as a file. |
+| `merge ID` or reuse after the handoff changed | Refused until a new review covers the current handoff. Approvals recorded before this check also need a new review. Merged tasks keep their existing record. |
+
+A follow-up types nothing unless the latest worker attempt is the only live owner of the task checkout and branch, the pane's foreground process is that provider in that checkout, the provider reports idle or done with no contrary child, and a dispatch slot is free. The slot is reserved before typing. Delivery counts only when the worker's status changes to working or blocked within 20 seconds. Otherwise the launcher shows the pane if it can, leaves the process alone and never resends. Read the pane, then run `followup ID --cancel` to release the slot. That command types nothing.
+
+The checks rely on provider status reports and local process metadata. A provider that reports no status cannot receive a follow-up and blocks a new review while its terminal is open. Close that terminal yourself after reading it, or wait.
 
 The optional skills are `rex-auto`, `rex-spawn`, `rex-parallel`, `rex-status`, `rex-resume`, `rex-review` and `rex-merge`. For troubleshooting, run `~/.local/bin/rex-flow doctor` inside a Rex project terminal. Use `status --offline` if the Rex socket is unavailable. Inspect existing terminals before retrying a launch with an uncertain result.
 
