@@ -156,8 +156,24 @@ def reserved(run):
     return bool(rows) and rows[-1]["state"] in ("reserved", "ambiguous")
 
 
-def capacity(project, rex, active_blocks, errors):
+def status_reading(rex, block, readings):
+    """Program status of one terminal, read at most once per admission decision.
+
+    A decision that reads a terminal twice can act on the reading it likes. Every check of one
+    decision shares this reading, and a failed read stays failed."""
+    if block not in readings:
+        try:
+            readings[block] = json.loads(rex("block", "call", "-b", block, "program_status"))
+        except Exception as exc:
+            readings[block] = exc
+    if isinstance(readings[block], Exception):
+        raise readings[block]
+    return readings[block]
+
+
+def capacity(project, rex, active_blocks, errors, readings=None):
     from inventory import activity, records
+    readings = {} if readings is None else readings
     available = limit()
     counted = set()
     for _, _, run in attempts(project):
@@ -175,8 +191,11 @@ def capacity(project, rex, active_blocks, errors):
         if exit_status(run) is not None:
             continue
         try:
-            statuses = json.loads(rex("block", "call", "-b", block, "program_status"))
-            state, _ = activity(records(statuses), run["agent"])
+            rows = records(status_reading(rex, block, readings))
+            state, _ = activity(rows, run["agent"])
+            # A quiet agent with a busy child still occupies its terminal.
+            if any(row.get("state") not in ("idle", "done") for row in rows):
+                state = "working" if state in ("idle", "done") else state
         except errors:
             state = "unknown"
         if state not in ("idle", "done") or (

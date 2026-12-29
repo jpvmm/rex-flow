@@ -2683,3 +2683,64 @@ class FlowTest(unittest.TestCase):
         self.assertTrue(self.agent_row("api")["available"])
         self.cli("merge", "api")
         self.assertEqual(flow.Project().task("api")["state"], "merged")
+
+    def test_re_review_admission_rests_on_one_status_reading_per_terminal(self):
+        self.reviewed("api", "CHANGES")
+        project = flow.Project()
+        work, notes = project.home / "api/code", project.home / "api/notes"
+        second = self.commit(work, "api.py", "v2")
+        (notes / "handoff.md").write_text(f"READY {second}\nPassed checks again.")
+        self.settle()
+        idle = dict(app="claude", state="idle")
+        child = dict(app="claude", id="child", state="working")
+        transport = self.rex
+        reads = []
+
+        def answering(replies):
+            def answer(*args):
+                if args[:4] == ("block", "call", "-b", "pane-1") and args[4] == "program_status":
+                    reads.append(args)
+                    reply = replies[min(len(reads), len(replies)) - 1]
+                    if isinstance(reply, Exception):
+                        raise reply
+                    return json.dumps(reply)
+                return transport(*args)
+            return answer
+        busy = [(1, dict(records=[idle, child]), "child child is working"),
+                (2, dict(records=[dict(idle, state="working")]), "claude is working"),
+                (2, dict(records=[]), "no claude status record"),
+                (2, dict(records=[idle, dict(idle)]), "conflicting claude status records"),
+                (2, dict(records=[dict(idle, id=0)]), "status is unavailable"),
+                (2, dict(records=[dict(idle, state=["idle"])]), "status is unavailable"),
+                (2, flow.Error("timeout"), "status is unavailable"),
+                (16, dict(records=[idle, dict(app="npm", id=7, state="blocked")]), "child 7 is blocked")]
+        for limit, reply, reason in busy:
+            for new in ((), ("--new",)):
+                reads.clear()
+                with patch.dict(os.environ, {"REX_FLOW_MAX_ACTIVE": str(limit)}), \
+                        patch.object(flow, "rex", side_effect=answering([reply])), \
+                        self.assertRaisesRegex(flow.Error, r"Review attempt 2 \(claude, launch \w+, block pane-1, "
+                                               r"session [\w:-]+\) blocks a new review: .*" + reason
+                                               + ".*No new agent started"):
+                    self.cli("review", "api", *new)
+                self.assertEqual(len(reads), 1)
+                self.assertEqual(len(flow.Project().task("api")["attempts"]), 2)
+                self.assertEqual(len(self.tabs), 2)
+        with patch.dict(os.environ, {"REX_FLOW_MAX_ACTIVE": "1"}):
+            self.status["pane-0"] = [dict(app="codex", state="idle"), dict(app="codex", id="build", state="working")]
+            self.assertEqual(flow.Project().free_slots(), 0)
+            with self.assertRaisesRegex(flow.Error, "Concurrency limit reached"):
+                self.cli("review", "api")
+            self.assertEqual(len(self.tabs), 2)
+            self.settle()
+            self.assertEqual(flow.Project().free_slots(), 1)
+        reads.clear()
+        later = [dict(records=[idle]), dict(records=[idle, child])]
+        with patch.dict(os.environ, {"REX_FLOW_MAX_ACTIVE": "1"}), patch.object(flow, "rex", side_effect=answering(later)):
+            self.cli("review", "api")
+        self.assertEqual(len(reads), 1)
+        self.assertEqual(len(flow.Project().task("api")["attempts"]), 3)
+        self.assertEqual(len(self.tabs), 3)
+        self.assertIn("already covers", self.cli("review", "api"))
+        self.assertEqual(len(flow.Project().task("api")["attempts"]), 3)
+        self.assertEqual(len(self.tabs), 3)

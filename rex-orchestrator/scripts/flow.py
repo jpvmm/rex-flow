@@ -563,8 +563,8 @@ class Project:
         else:
             self.data.update(root=str(self.root), branch=branch)
 
-    def free_slots(self, live=None):
-        return runtime.capacity(self, rex, live if live is not None else live_blocks(), FAILURES)
+    def free_slots(self, live=None, readings=None):
+        return runtime.capacity(self, rex, live if live is not None else live_blocks(), FAILURES, readings)
 
     def start_agent(self, run, session, name, role, brief, notes, options=(), mode=None):
         target = runtime.target(rex, session)
@@ -1038,9 +1038,13 @@ class Project:
         live = live_blocks()
         if reviewing and self.review_exists(t, sha, evidence, live, args.new):
             return
+        # One status reading per terminal decides both capacity and whether earlier reviewers are quiet.
+        readings = {}
+        slots = self.free_slots(live, readings)
         for number, run in enumerate(t["attempts"], 1):
             if reviewing:
-                reason = self.reviewer_busy(t, run) if run["role"] == "reviewer" and run.get("block") in live else None
+                reason = (self.reviewer_busy(t, run, readings)
+                          if run["role"] == "reviewer" and run.get("block") in live else None)
                 if reason:
                     raise Error(
                         f"Review attempt {number} ({run['agent']}, launch {run.get('launch_id', 'unrecorded')}, "
@@ -1054,7 +1058,7 @@ class Project:
                           f"before retrying handoff {args.id}. No new agent started.")
                     return
                 raise Error(f"Task still has an open {run['role']} terminal. Continue there or close it first.")
-        if not self.free_slots(live):
+        if not slots:
             raise Error("Concurrency limit reached. Retry when a slot opens.")
         self.prepare_memory()
         if reviewing:
@@ -1088,8 +1092,10 @@ class Project:
               f"Use review {t['id']} --new for another review of the same evidence.")
         return True
 
-    def reviewer_busy(self, t, run):
-        """Name why an open reviewer terminal still holds the review. None means it finished and is quiet."""
+    def reviewer_busy(self, t, run, readings):
+        """Name why an open reviewer terminal still holds the review. None means it finished and is quiet.
+
+        The status comes from readings, shared with the capacity scan of the same decision."""
         sha = run.get("review_sha")
         if not sha:
             with contextlib.suppress(ValueError):
@@ -1100,7 +1106,7 @@ class Project:
         if not verdict(run["output"], sha):
             return "its verdict is missing or incomplete"
         try:
-            status = json.loads(rex("block", "call", "-b", run["block"], "program_status"))
+            status = runtime.status_reading(rex, run["block"], readings)
             return inventory.unsettled(inventory.records(status), run["agent"], runtime.exit_status(run) is not None)
         except FAILURES as exc:
             return f"its status is unavailable ({exc})"
