@@ -1157,7 +1157,7 @@ class Project:
             sent = self.send_followup(args)
         if not sent:
             return
-        block, agent, token, pid = sent
+        block, agent, token, pid, caller = sent
         # Other commands may run while the worker picks the message up. The reservation holds the slot.
         deadline = time.monotonic() + FOLLOWUP_WAIT
         while True:
@@ -1180,7 +1180,7 @@ class Project:
                 raise Error("The follow-up record changed while waiting. Check status before acting.")
             record = worker["followups"][-1]
             if late:
-                self.unconfirmed(args.id, worker, record, f"no status change was confirmed within "
+                self.unconfirmed(args.id, worker, record, caller, f"no status change was confirmed within "
                                                          f"{FOLLOWUP_WAIT} seconds (last reading: {agent} {state})")
             # Work started by a replacement process says nothing about the worker that was verified.
             try:
@@ -1188,20 +1188,21 @@ class Project:
             except Exception as exc:
                 reason = f"its process could not be read ({type(exc).__name__}: {exc})"
             if reason:
-                self.unconfirmed(args.id, worker, record, f"after the input, {reason}")
+                self.unconfirmed(args.id, worker, record, caller, f"after the input, {reason}")
             record.update(state="delivered", observed=state)
             self.save()
             print(f"{args.id} → follow-up {record['number']} received. {agent} is {state}."
                   + (" It needs attention. Inspect its terminal." if state == "blocked" else ""))
 
-    def unconfirmed(self, name, worker, record, reason):
+    def unconfirmed(self, name, worker, record, caller, reason):
         record["state"] = "ambiguous"
         self.save()
         # The task ID selects the latest attempt, which can be a reviewer. Name the worker itself.
         target = worker.get("launch_id") or worker["block"]
-        shown = f"Show it with attach {target}."
+        # The anchor is the caller verified before typing. REX_BLOCK can be unset in an agent shell.
+        shown = f"Show it with attach {target} --anchor {caller}."
         try:
-            shown = controls.control(self, worker["rex_session"], rex, "attach", target, os.environ.get("REX_BLOCK"))
+            shown = controls.control(self, worker["rex_session"], rex, "attach", target, caller)
         except Exception:
             pass
         raise Error(f"Receipt of the follow-up to {name} is unconfirmed: {reason}. Worker block "
@@ -1316,16 +1317,17 @@ class Project:
         try:
             rex("send", "-b", block, message)
         except FAILURES as exc:
-            self.unconfirmed(name, worker, record, f"Rex did not confirm the typed line ({exc})")
+            self.unconfirmed(name, worker, record, caller, f"Rex did not confirm the typed line ({exc})")
         # Enter submits whatever holds the line. Press it only for the process that was verified.
         reason, _ = self.inspect_worker(t, worker, session, caller, pid, screen=False)
         if reason:
-            self.unconfirmed(name, worker, record, f"the line was typed but Enter was not pressed, because {reason}")
+            self.unconfirmed(name, worker, record, caller,
+                             f"the line was typed but Enter was not pressed, because {reason}")
         try:
             rex("send-key", "-b", block, "enter")
         except FAILURES as exc:
-            self.unconfirmed(name, worker, record, f"Rex did not confirm Enter ({exc})")
-        return block, worker["agent"], record["id"], pid
+            self.unconfirmed(name, worker, record, caller, f"Rex did not confirm Enter ({exc})")
+        return block, worker["agent"], record["id"], pid, caller
 
     def merge(self, name):
         t = self.task(name)

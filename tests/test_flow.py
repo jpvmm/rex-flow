@@ -2554,3 +2554,46 @@ class FlowTest(unittest.TestCase):
         for number, row in enumerate((dict(root), dict(root, id=None))):
             self.status["pane-0"] = [row]
             self.assertIn("received", self.cli("followup", "api", "--note", f"Root shape {number}."))
+
+    def test_unconfirmed_follow_up_shows_the_worker_beside_the_caller_rex_named(self):
+        self.reviewed("api", "CHANGES")
+        self.receives = False
+        transport = self.rex
+        state = dict(fail=None)
+
+        def located(*args):
+            if args[0] == "whoami":
+                return json.dumps(dict(session_id="original-pane", block_id="original-pane"))
+            if args[0] == state["fail"]:
+                self.typed.append(args)
+                raise flow.Error("timeout")
+            reply = transport(*args)
+            if args[0] == "send" and state["fail"] == "label":
+                self.background["pane-0"]["label"] = "other"
+            return reply
+        label = self.background["pane-0"]["label"]
+        launch = flow.Project().task("api")["attempts"][0]["launch_id"]
+        cases = [(None, "no status change was confirmed", 2), ("send", "did not confirm the typed line", 1),
+                 ("send-key", "did not confirm Enter", 2), ("label", "Enter was not pressed", 1)]
+        with patch.dict(os.environ, {"REX_BLOCK": "", "REX_SESSION": "original-pane", "REX_FLOW_MAX_ACTIVE": "1"}), \
+                patch.object(flow, "session_id", return_value="original-pane"), \
+                patch.object(flow, "FOLLOWUP_WAIT", 0), patch.object(flow, "rex", side_effect=located):
+            for fail, reason, inputs in cases:
+                for visible in (True, False):
+                    self.anchor_visible, state["fail"] = visible, fail
+                    self.shown.clear()
+                    sent = len(self.typed)
+                    shown = "Shown below" if visible and fail != "label" else f"attach {launch} --anchor original-pane"
+                    with self.assertRaisesRegex(flow.Error, f"unconfirmed: .*{reason}.*{shown}.*Nothing was resent"):
+                        self.cli("followup", "api")
+                    self.assertEqual(self.shown, ["pane-0"] if visible and fail != "label" else [])
+                    self.assertEqual(len(self.typed) - sent, inputs)
+                    state["fail"] = None
+                    self.background["pane-0"]["label"] = label
+                    self.assertEqual(flow.Project().task("api")["attempts"][0]["followups"][-1]["state"], "ambiguous")
+                    self.assertEqual(flow.Project().free_slots(), 0)
+                    with self.assertRaisesRegex(flow.Error, "no confirmed receipt"):
+                        self.cli("followup", "api")
+                    self.assertEqual(len(self.typed) - sent, inputs)
+                    self.assertEqual(self.shown, ["pane-0"] if visible and fail != "label" else [])
+                    self.cli("followup", "api", "--cancel")
