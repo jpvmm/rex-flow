@@ -135,6 +135,49 @@ class BackgroundTests(unittest.TestCase):
             self.assertEqual(monitor.relevant(json.dumps(dict(payload=dict(event=event)))), expected)
         self.assertFalse(monitor.relevant("bad data"))
 
+    def test_monitor_resolves_the_selected_login_pane_before_loading_a_project(self):
+        anchor = dict(self.anchor, block_id="block:test", flavor="com.superlogical.terminal.shell")
+        login = dict(path="/usr/bin/login", pid=108, name="login")
+        responses = [
+            '{"session_id":"session"}', json.dumps({"blocks":[anchor]}), '{"host_id":"host"}',
+            json.dumps(dict(foreground=login, child=login)), '{"block_ids":["panel"]}',
+        ]
+        record = b"p109\0R108\0ccodex\0\nfcwd\0n/tmp/Project with spaces\0\n"
+        with patch.object(flow, "rex", side_effect=responses) as rex, \
+             patch.object(runtime.subprocess, "check_output", return_value=record) as lsof, \
+             patch.object(flow, "git", return_value=str(self.home)) as git, \
+             patch.object(flow, "Project", side_effect=AssertionError("unrelated project")), \
+             patch("builtins.print"):
+            flow.execute(flow.parser().parse_args(["monitor", "--beside", "block:test"]))
+        git.assert_called_once_with("/tmp/Project with spaces", "rev-parse", "--show-toplevel")
+        command = lsof.call_args.args[0]
+        self.assertEqual(command[command.index("-g")+1], "108")
+        self.assertEqual(command[command.index("-u")+1], str(os.getuid()))
+        split = rex.call_args.args
+        self.assertEqual(split[split.index("-b")+1], "block:test")
+        self.assertEqual(split[split.index("-c")+1], str(self.home))
+
+    def test_login_never_guesses_between_processes_or_folders(self):
+        login = dict(path="/usr/bin/login", pid=108, name="login")
+        record = b"p109\0R108\0ccodex\0\nfcwd\0n/tmp/project\0\n"
+        with patch.object(runtime.subprocess, "check_output") as lsof:
+            for info in (dict(foreground=dict(login, cwd="/actual"), child=login),
+                         dict(foreground=login, child=dict(login, pid=110))):
+                self.assertEqual(runtime.foreground(info), info["foreground"])
+            lsof.assert_not_called()
+            for raw in (record*2, record.replace(b"R108", b"R110"), b"", b"p109"):
+                lsof.return_value = raw
+                self.assertEqual(runtime.foreground(dict(foreground=login, child=login)), login)
+            lsof.side_effect = subprocess.TimeoutExpired("lsof", 2)
+            self.assertEqual(runtime.foreground(dict(foreground=login, child=login)), login)
+
+    def test_remote_monitor_anchor_never_uses_a_local_pid(self):
+        anchor = dict(self.anchor, flavor="com.superlogical.terminal.shell")
+        with patch.object(flow, "rex", return_value='{"host_id":"another"}') as rex:
+            with self.assertRaisesRegex(flow.Error, "local project terminal"):
+                flow.pane_root("block:test", anchor)
+            rex.assert_called_once_with("whoami", "--json")
+
     def test_reuse_existing_side_pane(self):
         blocks = [dict(block_id="block:one",window_id="w",label="shell",placement="placed"),
                   dict(block_id="block:panel",window_id="w",label="Agents",placement="placed")]

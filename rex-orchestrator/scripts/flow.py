@@ -118,7 +118,7 @@ def project_session(host_id):
                     or block.get("flavor") != "com.superlogical.terminal.shell"):
                 continue
             info = json.loads(rex("block", "call", "-b", block["block_id"], "process"))
-            foreground = info.get("foreground") or {}
+            foreground = runtime.foreground(info)
             cwd = foreground.get("cwd")
             if (foreground.get("name") in HOSTS and cwd and Path(cwd).is_absolute()
                     and Path(cwd).resolve() == root):
@@ -281,6 +281,20 @@ def agent_command(agent, brief, notes=None, options=()):
     return argv, mode
 
 
+def pane_root(anchor, owner):
+    host = json.loads(rex("whoami", "--json")).get("host_id")
+    if not host or owner.get("host_id") != host or owner.get("flavor") != "com.superlogical.terminal.shell":
+        raise Error("Choose a local project terminal for the Agents panel.")
+    process = json.loads(rex("block", "call", "-b", anchor, "process"))
+    cwd = runtime.foreground(process).get("cwd")
+    if not cwd or not Path(cwd).is_absolute():
+        raise Error("Rex could not identify this terminal's folder. Focus the project terminal and try again.")
+    try:
+        return git(cwd, "rev-parse", "--show-toplevel")
+    except Error as exc:
+        raise Error("Open Agents from a terminal inside a Git project.") from exc
+
+
 def open_monitor(root, anchor):
     if not anchor or not anchor.startswith("block:"):
         raise Error("Choose the coordinator pane by its full Rex block ID.")
@@ -289,6 +303,8 @@ def open_monitor(root, anchor):
     owner = panes.get(anchor)
     if not owner or not owner.get("window_id"):
         raise Error("The coordinator needs a visible terminal.")
+    if root is None:
+        root = pane_root(anchor, owner)
     for block, pane in panes.items():
         if pane.get("window_id") == owner["window_id"] and pane.get("label") == "Agents":
             process = json.loads(rex("block", "call", "-b", block, "process"))
@@ -1287,6 +1303,9 @@ def execute(args):
         if result is not None:
             print(json.dumps(result))
         return
+    if args.action == "monitor" and args.beside:
+        print(open_monitor(None, args.beside))
+        return
     project = Project()
     project.launch_mode = getattr(args, "launch_mode", None)
     if args.action == "memory" and args.operation == "show":
@@ -1308,9 +1327,6 @@ def execute(args):
         return board(project)
     if args.action == "monitor":
         import monitor
-        if args.beside:
-            print(open_monitor(project.root, args.beside))
-            return
         session = runtime.target(rex, session_id())
         if args.json:
             print(json.dumps(project.activity(session), indent=2))

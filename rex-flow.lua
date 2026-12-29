@@ -84,11 +84,9 @@ rex.action{
   name = "rex_flow_agents",
   title = "Rex Flow: Show Agents",
   run = function(ctx)
-    local cwd = focused_cwd(ctx)
-    if not cwd then error("Focus a terminal in the project first.", 0) end
+    if not ctx.block_id then error("Focus a project terminal to open Agents.", 0) end
     local result, err = rex.exec{
-      "/bin/zsh", "-f", "-c", [[cd -- "$1" && exec "$HOME/.local/bin/rex-flow" monitor --beside "$2"]],
-      "rex-flow-agents", cwd, ctx.block_id,
+      os.getenv("HOME") .. "/.local/bin/rex-flow", "monitor", "--beside", ctx.block_id,
     }
     if not result then error(err, 0) end
     if not result.ok then error(result.stderr, 0) end
