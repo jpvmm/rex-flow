@@ -1303,7 +1303,7 @@ class FlowTest(unittest.TestCase):
         return next(r for r in json.loads(self.cli("agents", "--json"))["agents"] if r["task"] == name)
 
     def test_one_slot_review_loop_binds_evidence_and_keeps_every_terminal(self):
-        with patch.dict(os.environ, {"REX_FLOW_MAX_ACTIVE": "1"}), patch.object(flow, "FOLLOWUP_WAIT", 0):
+        with patch.dict(os.environ, {"REX_FLOW_MAX_ACTIVE": "1"}), patch.object(flow, "FOLLOWUP_WAIT", 5):
             first, report = self.reviewed("api", "CHANGES")
             project = flow.Project()
             work, notes = project.home / "api/code", project.home / "api/notes"
@@ -1491,7 +1491,7 @@ class FlowTest(unittest.TestCase):
         refused("expected an identified codex process in",
                 processes=dict(foreground=dict(name="codex", cwd=str(self.repo), pid=7)))
         refused("expected an identified codex process in", processes=dict(foreground=dict(name="codex", cwd=str(work))))
-        refused("runs an unknown program", processes=dict(foreground=None))
+        refused("Rex returned no foreground process", processes=dict(foreground=None))
         self.status["pane-1"] = [dict(app="claude-code", state="working")]
         refused("Concurrency limit reached", limit="1")
         self.status["pane-1"] = [dict(app="claude-code", state="idle")]
@@ -1523,7 +1523,7 @@ class FlowTest(unittest.TestCase):
         with patch.dict(os.environ, {"REX_FLOW_MAX_ACTIVE": "1"}), patch.object(flow, "FOLLOWUP_WAIT", 0):
             launch = flow.Project().task("api")["attempts"][0]["launch_id"]
             self.assertEqual(flow.Project().task("api")["attempts"][-1]["role"], "reviewer")
-            with self.assertRaisesRegex(flow.Error, "unconfirmed: codex stayed idle.*Worker block pane-0. "
+            with self.assertRaisesRegex(flow.Error, "unconfirmed: no status change was confirmed.*codex idle.*Worker block pane-0. "
                                                     f"Shown below.*Nothing was resent.*logs {launch}"):
                 self.cli("followup", "api")
             self.assertEqual([call[0] for call in self.typed], ["send", "send-key"])
@@ -1554,7 +1554,7 @@ class FlowTest(unittest.TestCase):
             return transport(*args)
         with patch.object(flow, "rex", side_effect=timeout):
             launch = flow.Project().task("api")["attempts"][0]["launch_id"]
-            with self.assertRaisesRegex(flow.Error, "Rex did not confirm the input .timeout.*Worker block pane-0. "
+            with self.assertRaisesRegex(flow.Error, "Rex did not confirm the typed line .timeout.*Worker block pane-0. "
                                                     f"Show it with attach {launch}"):
                 self.cli("followup", "api")
             with self.assertRaisesRegex(flow.Error, "no confirmed receipt"):
@@ -1566,7 +1566,7 @@ class FlowTest(unittest.TestCase):
         self.cli("spawn", "api", "claude", "Add endpoint")
         self.settle()
         note = "Also cover empty input.\nrm -rf $(HOME)"
-        with patch.object(flow, "FOLLOWUP_WAIT", 0):
+        with patch.object(flow, "FOLLOWUP_WAIT", 5):
             self.assertIn("claude is working", self.cli("followup", "api", "--note", note))
             self.settle()
             self.assertIn("already delivered", self.cli("followup", "api", "--note", note))
@@ -1638,7 +1638,7 @@ class FlowTest(unittest.TestCase):
             self.cli("followup", "claude", "--note", "Cover empty input.")
         self.assertEqual(self.typed, [])
         self.screens["pane-1"] = f"❯ earlier request\n\n⏺ Done.\n\n{rule}\n❯\xa0\n{rule}\n\n  ⏵⏵ accept edits on (shift+tab to cycle) · ? for shortcuts"
-        with patch.object(flow, "FOLLOWUP_WAIT", 0):
+        with patch.object(flow, "FOLLOWUP_WAIT", 5):
             self.assertIn("received", self.cli("followup", "claude", "--note", "Cover empty input."))
         self.assertEqual([call[:3] for call in self.typed], [("send", "-b", "pane-1"), ("send-key", "-b", "pane-1")])
 
@@ -1691,7 +1691,7 @@ class FlowTest(unittest.TestCase):
                 return reply
             with patch.dict(os.environ, {"REX_FLOW_MAX_ACTIVE": "1"}), patch.object(flow, "FOLLOWUP_WAIT", 0), \
                     patch.object(flow, "rex", side_effect=answer):
-                with self.assertRaisesRegex(flow.Error, "unconfirmed: codex stayed (idle|without a status record)"):
+                with self.assertRaisesRegex(flow.Error, "unconfirmed: no status change was confirmed.*codex (idle|without a status record)"):
                     self.cli("followup", "api")
                 self.assertEqual(flow.Project().task("api")["attempts"][0]["followups"][-1]["state"], "ambiguous")
                 self.status["pane-0"] = [dict(app="codex", state="idle")]
@@ -1728,7 +1728,7 @@ class FlowTest(unittest.TestCase):
             if path == report:
                 report.write_text("incomplete")
             return data
-        with patch.object(Path, "read_bytes", replaced_after_read), patch.object(flow, "FOLLOWUP_WAIT", 0):
+        with patch.object(Path, "read_bytes", replaced_after_read), patch.object(flow, "FOLLOWUP_WAIT", 5):
             self.assertIn("received", self.cli("followup", "api"))
         self.assertEqual(report.read_text(), "incomplete")
         self.assertEqual((flow.Project().home / "api/notes/feedback.md").read_bytes(), validated)
@@ -1856,7 +1856,7 @@ class FlowTest(unittest.TestCase):
                     self.assertEqual(json.loads(args[5])["id"], 7)
                     return json.dumps(blob)
                 return self.rex(*args)
-            with patch.object(flow, "rex", side_effect=capture), patch.object(flow, "FOLLOWUP_WAIT", 0):
+            with patch.object(flow, "rex", side_effect=capture), patch.object(flow, "FOLLOWUP_WAIT", 5):
                 if (first, blob) == accepted:
                     self.assertIn("received", self.cli("followup", "api"))
                     break
@@ -1883,7 +1883,7 @@ class FlowTest(unittest.TestCase):
                 if args[0] == "send-key":
                     change()
                 return reply
-            with patch.dict(os.environ, {"REX_FLOW_MAX_ACTIVE": "1"}), patch.object(flow, "FOLLOWUP_WAIT", 0), \
+            with patch.dict(os.environ, {"REX_FLOW_MAX_ACTIVE": "1"}), patch.object(flow, "FOLLOWUP_WAIT", 5), \
                     patch.object(flow, "rex", side_effect=on_enter):
                 with self.assertRaisesRegex(flow.Error, "unconfirmed: after the input, .*" + reason + ".*Nothing was resent"):
                     self.cli("followup", "api")
@@ -1963,3 +1963,102 @@ class FlowTest(unittest.TestCase):
             self.assertEqual(flow.Project().free_slots(), 2)
         self.assertEqual(len(self.typed), 2)
         self.assertEqual(flow.Project().task("api")["attempts"][0]["followups"][-1]["state"], "withdrawn")
+
+    def test_enter_is_withheld_when_the_pane_changes_after_the_text(self):
+        self.reviewed("api", "CHANGES")
+        project = flow.Project()
+        work, exit_file = str(project.home / "api/code"), Path(project.task("api")["attempts"][0]["exit_file"])
+        transport = self.rex
+
+        def unreadable():
+            self.processes["pane-0"] = "not a process record"
+        for change, reason in (
+                (lambda: self.processes.update({"pane-0": dict(foreground=dict(name="zsh", cwd=work, pid=123))}),
+                 "it runs zsh"),
+                (lambda: self.processes.update({"pane-0": dict(foreground=dict(name="codex", cwd=work, pid=123))}),
+                 "no longer the one that was verified"),
+                (lambda: exit_file.write_text("0\n"), "provider process exited"),
+                (lambda: self.status.update({"pane-0": [dict(app="codex", state="blocked")]}), "codex is blocked"),
+                (lambda: self.background["pane-0"].update(label="other"), "not the single live codex owner"),
+                (unreadable, "Rex returned no foreground process"),
+                (lambda: self.processes.update({"pane-0": dict(foreground=dict(name="codex", cwd=7, pid=4006))}),
+                 "expected an identified codex process")):
+            label = self.background["pane-0"]["label"]
+            sent = len(self.typed)
+
+            def after_text(*args):
+                reply = transport(*args)
+                if args[0] == "send":
+                    change()
+                return reply
+            with patch.dict(os.environ, {"REX_FLOW_MAX_ACTIVE": "1"}), patch.object(flow, "rex", side_effect=after_text):
+                with self.assertRaisesRegex(flow.Error, "typed but Enter was not pressed, because .*" + reason
+                                            + ".*Nothing was resent"):
+                    self.cli("followup", "api")
+                self.assertEqual([call[0] for call in self.typed[sent:]], ["send"])
+                self.assertEqual(flow.Project().task("api")["attempts"][0]["followups"][-1]["state"], "ambiguous")
+                self.processes.pop("pane-0", None)
+                self.background["pane-0"]["label"] = label
+                if exit_file.exists():
+                    exit_file.unlink()
+                self.settle()
+                self.assertEqual(flow.Project().free_slots(), 0)
+                with self.assertRaisesRegex(flow.Error, "no confirmed receipt"):
+                    self.cli("followup", "api")
+                self.assertEqual(len(self.typed), sent + 1)
+                self.cli("followup", "api", "--cancel")
+
+    def test_status_change_seen_after_the_wait_is_not_receipt(self):
+        self.reviewed("api", "CHANGES")
+        self.receives = False
+        transport = self.rex
+        for slow in ("reply", "sleep"):
+            clock = [100.0]
+            typed = len(self.typed)
+            self.status["pane-0"] = [dict(app="codex", state="idle")]
+
+            def delayed(*args):
+                if args[3:5] == ("pane-0", "program_status") and len(self.typed) == typed + 2:
+                    if slow == "reply":
+                        clock[0] += 0.12
+                        self.status["pane-0"] = [dict(app="codex", state="working")]
+                return transport(*args)
+
+            def sleep(seconds):
+                clock[0] += 0.12
+                self.status["pane-0"] = [dict(app="codex", state="working")]
+            with patch.object(flow, "FOLLOWUP_WAIT", 0.03), patch.object(flow, "rex", side_effect=delayed), \
+                    patch.object(flow.time, "monotonic", lambda: clock[0]), \
+                    patch.object(flow.time, "sleep", sleep):
+                with self.assertRaisesRegex(flow.Error, "unconfirmed: no status change was confirmed within 0.03 seconds "
+                                                        ".last reading: codex working."):
+                    self.cli("followup", "api")
+            self.assertEqual(flow.Project().task("api")["attempts"][0]["followups"][-1]["state"], "ambiguous")
+            self.cli("followup", "api", "--cancel")
+        self.assertEqual(len(self.typed), 4)
+
+    def test_refused_follow_up_leaves_worker_notes_as_they_were(self):
+        self.reviewed("api", "CHANGES")
+        notes = flow.Project().home / "api/notes"
+        (notes / "feedback.md").write_text("Earlier feedback the worker may still need.")
+        before = sorted(path.name for path in notes.iterdir())
+        self.screens["pane-0"] = "• Done.\n\n› half typed draft\n\n  71% context left"
+        with self.assertRaisesRegex(flow.Error, "does not show an empty input prompt"):
+            self.cli("followup", "api", "--note", "new request")
+
+        def unreadable(*args):
+            if args[4:5] == ("format",):
+                raise flow.Error("timeout")
+            return self.rex(*args)
+        with patch.object(flow, "rex", side_effect=unreadable), self.assertRaisesRegex(flow.Error, "timeout"):
+            self.cli("followup", "api", "--note", "new request")
+        self.assertEqual((notes / "feedback.md").read_text(), "Earlier feedback the worker may still need.")
+        self.assertEqual(sorted(path.name for path in notes.iterdir()), before)
+        self.assertEqual(self.typed, [])
+        self.assertNotIn("followups", flow.Project().task("api")["attempts"][0])
+        self.assertEqual(flow.Project().free_slots(), 16)
+        del self.screens["pane-0"]
+        self.assertIn("received", self.cli("followup", "api", "--note", "new request"))
+        self.assertEqual((notes / "followup-1.md").read_text(), "new request\n")
+        self.assertIn("CHANGES", (notes / "feedback.md").read_text())
+        self.assertEqual(sorted(path.name for path in notes.iterdir()), sorted(before + ["followup-1.md"]))

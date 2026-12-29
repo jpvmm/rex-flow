@@ -1082,9 +1082,12 @@ class Project:
         work, agent = self.work(t), worker["agent"]
         if runtime.exit_status(worker) is not None:
             return "its provider process exited", None
-        program = runtime.foreground(json.loads(rex("block", "call", "-b", worker["block"], "process")))
+        info = json.loads(rex("block", "call", "-b", worker["block"], "process"))
+        if not isinstance(info, dict) or not isinstance(info.get("foreground"), dict):
+            return "Rex returned no foreground process for it", None
+        program = runtime.foreground(info)
         cwd, pid = program.get("cwd"), program.get("pid")
-        if (program.get("name") != agent or type(pid) is not int or not cwd
+        if (program.get("name") != agent or type(pid) is not int or not isinstance(cwd, str) or not cwd
                 or Path(cwd).resolve() != work.resolve()):
             return (f"it runs {program.get('name') or 'an unknown program'} in {cwd or 'an unknown folder'}, "
                     f"expected an identified {agent} process in {work}"), None
@@ -1092,11 +1095,12 @@ class Project:
             return "its foreground process is no longer the one that was verified", None
         return None, pid
 
-    def worker_blocker(self, t, worker, session, caller, before=None):
+    def worker_blocker(self, t, worker, session, caller, before=None, screen=True):
         """Name why this pane is not the task's own provider waiting for input, with its process ID.
 
-        Runs before the slower checks, then again as the last step before typing. The second call
-        passes the first process ID and also reads the screen."""
+        Runs before the slower checks, as the last step before typing and once more before Enter.
+        Later calls pass the first process ID. The call before typing also reads the screen, which
+        the call before Enter cannot, because the composer then holds the typed line."""
         block, work, agent = worker["block"], self.work(t), worker["agent"]
         if block == caller:
             return "it is the terminal this command runs in", None
@@ -1118,7 +1122,7 @@ class Project:
             reason = "it started less than 15 seconds ago"
         if reason:
             return f"it is not verified idle at its prompt: {reason}", None
-        if before is not None:
+        if before is not None and screen:
             # Status can report idle over a draft, a suggestion or a dialog. Only a screen read that
             # reaches the end can show the composer is the last thing on it.
             reason = inventory.prompt_problem(controls.output(rex, block, to_end=True), agent)
@@ -1141,7 +1145,9 @@ class Project:
                 state = inventory.root_state(inventory.records(status), agent) or "without a status record"
             except FAILURES:
                 state = "unreadable"
-            if state in ("working", "blocked") or time.monotonic() >= deadline:
+            # A reading that came back late may show activity that this request did not cause.
+            late = time.monotonic() > deadline
+            if late or state in ("working", "blocked"):
                 break
             time.sleep(FOLLOWUP_POLL)
         with self.locked():
@@ -1150,8 +1156,9 @@ class Project:
             if not worker or worker["followups"][-1]["state"] != "reserved":
                 raise Error("The follow-up record changed while waiting. Check status before acting.")
             record = worker["followups"][-1]
-            if state not in ("working", "blocked"):
-                self.unconfirmed(args.id, worker, record, f"{agent} stayed {state} for {FOLLOWUP_WAIT} seconds")
+            if late:
+                self.unconfirmed(args.id, worker, record, f"no status change was confirmed within "
+                                                         f"{FOLLOWUP_WAIT} seconds (last reading: {agent} {state})")
             # Work started by a replacement process says nothing about the worker that was verified.
             try:
                 reason, _ = self.process_blocker(t, worker, pid)
@@ -1234,37 +1241,59 @@ class Project:
                         "Retry when a slot opens. Nothing was typed.")
 
         number = len(history) + 1
-        sources = []
+        record = dict(id=uuid4().hex, state="reserved", at=int(time.time()), digest=digest)
+        # Staged under hidden names. A refused follow-up must not replace notes a later resume reads.
+        staged = {}
         if feedback is not None:
-            local_file(notes / "feedback.md").write_bytes(feedback)
-            sources.append(str(notes / "feedback.md"))
+            staged[notes / "feedback.md"] = feedback
         if note:
-            local_file(notes / f"followup-{number}.md").write_text(note + "\n")
-            sources.append(str(notes / f"followup-{number}.md"))
-        message = (f"Rex follow-up {number} · {name}: read {' and '.join(sources)}. Address it on {t['branch']} "
-                   f"in this checkout, verify, commit your own work, then rewrite {notes / 'handoff.md'} with "
-                   "first line READY and the new full git rev-parse HEAD, followed by checks and outcomes.")
+            staged[notes / f"followup-{number}.md"] = (note + "\n").encode("utf-8")
+        drafts = {path: path.with_name(f".{path.name}.{record['id']}") for path in staged}
+        message = (f"Rex follow-up {number} · {name}: read {' and '.join(map(str, staged))}. Address it on "
+                   f"{t['branch']} in this checkout, verify, commit your own work, then rewrite "
+                   f"{notes / 'handoff.md'} with first line READY and the new full git rev-parse HEAD, "
+                   "followed by checks and outcomes.")
         if not message.isprintable():
             raise Error("The notes path contains control characters. Nothing was typed.")
-        record = dict(id=uuid4().hex, state="reserved", at=int(time.time()), digest=digest, message=message)
-        worker["followups"] = [*history, record]
-        self.save()
-        # The capacity scan and the writes above took time. Check everything again, right before typing.
+        record["message"] = message
         try:
-            reason, _ = self.worker_blocker(t, worker, session, caller, pid)
+            for path, data in staged.items():
+                local_file(path)
+                drafts[path].write_bytes(data)
+            worker["followups"] = [*history, record]
+            self.save()
+            # The capacity scan and the writes above took time. Check everything again, right before typing.
+            try:
+                reason, _ = self.worker_blocker(t, worker, session, caller, pid)
+            except FAILURES as exc:
+                reason = f"it could not be inspected ({exc})"
+            if reason:
+                worker["followups"] = history
+                if not history:
+                    del worker["followups"]
+                self.save()
+                raise Error(refusal % reason)
+            for path, draft in drafts.items():
+                os.replace(draft, path)
+        finally:
+            for draft in drafts.values():
+                if draft.exists():
+                    draft.unlink()
+        try:
+            rex("send", "-b", block, message)
+        except FAILURES as exc:
+            self.unconfirmed(name, worker, record, f"Rex did not confirm the typed line ({exc})")
+        # Enter submits whatever holds the line. Press it only for the process that was verified.
+        try:
+            reason, _ = self.worker_blocker(t, worker, session, caller, pid, screen=False)
         except FAILURES as exc:
             reason = f"it could not be inspected ({exc})"
         if reason:
-            worker["followups"] = history
-            if not history:
-                del worker["followups"]
-            self.save()
-            raise Error(refusal % reason)
+            self.unconfirmed(name, worker, record, f"the line was typed but Enter was not pressed, because {reason}")
         try:
-            rex("send", "-b", block, message)
             rex("send-key", "-b", block, "enter")
         except FAILURES as exc:
-            self.unconfirmed(name, worker, record, f"Rex did not confirm the input ({exc})")
+            self.unconfirmed(name, worker, record, f"Rex did not confirm Enter ({exc})")
         return block, worker["agent"], record["id"], pid
 
     def merge(self, name):
