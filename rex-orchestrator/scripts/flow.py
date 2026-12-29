@@ -613,10 +613,11 @@ class Project:
         if "handoff_sha256" not in r:
             raise Error("This approval does not record which handoff it covered. "
                         f"Run review {name} for a review bound to the current evidence.")
-        copy = local_file(Path(r["file"]).parent / "handoff.md")
-        if (r["handoff_sha256"] != hashlib.sha256(data).hexdigest() or not copy.is_file()
-                or copy.read_bytes() != data):
+        if r["handoff_sha256"] != hashlib.sha256(data).hexdigest():
             raise Error(f"Handoff changed after review. Run review {name} to review the current evidence.")
+        if read_bytes(Path(r["file"]).parent / "handoff.md") != data:
+            raise Error("The reviewer's copy of the handoff is missing or changed, so this approval cannot "
+                        f"be verified. Run review {name} for a new review.")
 
     def bound_report(self, task, sha, data=None):
         """Return the handoff text for reuse or integration after checking what vouches for it."""
@@ -1005,7 +1006,7 @@ class Project:
             return
         for number, run in enumerate(t["attempts"], 1):
             if reviewing:
-                reason = self.reviewer_busy(run) if run["role"] == "reviewer" and run.get("block") in live else None
+                reason = self.reviewer_busy(t, run) if run["role"] == "reviewer" and run.get("block") in live else None
                 if reason:
                     raise Error(
                         f"Review attempt {number} ({run['agent']}, launch {run.get('launch_id', 'unrecorded')}, "
@@ -1029,13 +1030,20 @@ class Project:
             self.launch(t, session, agent, note=note, transfer=transfer, decision=decision, parent_id=parent_id)
 
     def review_exists(self, t, sha, evidence, live, new):
-        """Answer a repeated request with the review that already covers this commit and handoff."""
+        """Answer a repeated request with the intact review that already covers this commit and handoff."""
         r, latest = t.get("review"), t["attempts"][-1]
         if (new or t["state"] != "reviewing" or not r or latest["role"] != "reviewer" or r["sha"] != sha
                 or r.get("handoff_sha256") != hashlib.sha256(evidence).hexdigest()):
             return False
         result = verdict(r["file"], sha)
-        if not result and latest.get("block") not in live:
+        try:
+            # Merge would reject these. Reporting the review as usable would leave no way forward.
+            damaged = read_bytes(Path(r["file"]).parent / "handoff.md") != evidence or (
+                result == "APPROVED" and (head(latest["cwd"]) != sha or git(
+                    latest["cwd"], "status", "--porcelain", "--untracked-files=normal")))
+        except FAILURES:
+            damaged = True
+        if damaged or (not result and (latest.get("block") not in live or runtime.exit_status(latest) is not None)):
             return False
         print(f"Review attempt {len(t['attempts'])} by {r['agent']} already covers commit {sha[:12]} and this "
               f"handoff: {result or 'pending'}. Launch {latest.get('launch_id', 'unrecorded')}, session "
@@ -1043,17 +1051,57 @@ class Project:
               f"Use review {t['id']} --new for another review of the same evidence.")
         return True
 
-    def reviewer_busy(self, run):
+    def reviewer_busy(self, t, run):
         """Name why an open reviewer terminal still holds the review. None means it finished and is quiet."""
-        if runtime.exit_status(run) is not None:
-            return None
-        if not verdict(run["output"], run.get("review_sha")):
+        sha, r = run.get("review_sha"), t.get("review")
+        if not sha and r and r["file"] == run["output"]:
+            sha = r["sha"]
+        if not sha:
+            return "it does not record which commit it reviewed, so its verdict cannot be checked"
+        if not verdict(run["output"], sha):
             return "its verdict is missing or incomplete"
         try:
             status = json.loads(rex("block", "call", "-b", run["block"], "program_status"))
-            return inventory.unsettled(inventory.records(status), run["agent"])
+            return inventory.unsettled(inventory.records(status), run["agent"], runtime.exit_status(run) is not None)
         except FAILURES as exc:
             return f"its status is unavailable ({exc})"
+
+    def worker_blocker(self, t, worker, session, before=None):
+        """Name why this pane is not the task's own provider waiting for input, with its process ID.
+
+        Runs before the slower checks, then again as the last step before typing. The second call
+        passes the first process ID and also reads the screen."""
+        block, work, agent = worker["block"], self.work(t), worker["agent"]
+        panes = runtime.blocks(rex, session)
+        pane = panes.get(block)
+        if not pane:
+            return f"terminal {block} is not in this session. Use resume {t['id']} if it closed", None
+        owners = [run for run in t["attempts"] if run["role"] == "worker" and run.get("block") in panes]
+        if (agent != t["agent"] or owners != [worker] or worker["cwd"] != str(work)
+                or block == os.environ.get("REX_BLOCK") or runtime.exit_status(worker) is not None
+                or (worker.get("label") and pane.get("label") != worker["label"])
+                or git(work, "symbolic-ref", "--short", "HEAD") != t["branch"]):
+            return f"it is not the single live {agent} owner of {work} on {t['branch']}", None
+        program = runtime.foreground(json.loads(rex("block", "call", "-b", block, "process")))
+        cwd, pid = program.get("cwd"), program.get("pid")
+        if (program.get("name") != agent or type(pid) is not int or not cwd
+                or Path(cwd).resolve() != work.resolve()):
+            return (f"it runs {program.get('name') or 'an unknown program'} in {cwd or 'an unknown folder'}, "
+                    f"expected an identified {agent} process in {work}"), None
+        if before is not None and pid != before:
+            return "its foreground process changed during the checks", None
+        status = json.loads(rex("block", "call", "-b", block, "program_status"))
+        reason = inventory.unsettled(inventory.records(status), agent)
+        if not reason and time.time() - worker["started"] < 15:
+            reason = "it started less than 15 seconds ago"
+        if reason:
+            return f"it is not verified idle at its prompt: {reason}", None
+        if before is not None:
+            # Status can report idle over a draft, a suggestion or a dialog.
+            reason = inventory.prompt_problem(controls.output(rex, block), agent)
+            if reason:
+                return f"it does not show an empty input prompt: {reason}", None
+        return None, pid
 
     def followup(self, args):
         """Type one pointer to saved notes into the task's own idle worker. Never resend or close it."""
@@ -1140,30 +1188,10 @@ class Project:
         if not block or worker.get("rex_session", session) != session:
             raise Error(f"The {name} worker is recorded in session {worker.get('rex_session', 'unknown')}, "
                         "not this one. Nothing was typed.")
-        panes = runtime.blocks(rex, session)
-        pane = panes.get(block)
-        if not pane:
-            raise Error(f"The {name} worker terminal {block} is not in this session. Use resume {name} "
-                        "if it closed. Nothing was typed.")
-        owners = [run for run in t["attempts"] if run["role"] == "worker" and run.get("block") in panes]
-        if (worker["agent"] != t["agent"] or owners != [worker] or worker["cwd"] != str(work)
-                or block == os.environ.get("REX_BLOCK") or runtime.exit_status(worker) is not None
-                or (worker.get("label") and pane.get("label") != worker["label"])
-                or git(work, "symbolic-ref", "--short", "HEAD") != t["branch"]):
-            raise Error(f"Block {block} is not the single live {t['agent']} owner of {work} on {t['branch']}. "
-                        "Inspect it. Nothing was typed.")
-        program = runtime.foreground(json.loads(rex("block", "call", "-b", block, "process")))
-        cwd = program.get("cwd")
-        if program.get("name") != worker["agent"] or not cwd or Path(cwd).resolve() != work.resolve():
-            raise Error(f"Block {block} runs {program.get('name') or 'an unknown program'} in "
-                        f"{cwd or 'an unknown folder'}, expected {worker['agent']} in {work}. Nothing was typed.")
-        status = json.loads(rex("block", "call", "-b", block, "program_status"))
-        reason = inventory.unsettled(inventory.records(status), worker["agent"])
-        if not reason and time.time() - worker["started"] < 15:
-            reason = "it started less than 15 seconds ago"
+        refusal = f"The {name} worker in block {block} cannot take a follow-up: %s. Nothing was typed."
+        reason, pid = self.worker_blocker(t, worker, session)
         if reason:
-            raise Error(f"The {name} worker in block {block} is not verified idle at its prompt: {reason}. "
-                        "Nothing was typed.")
+            raise Error(refusal % reason)
         if not self.free_slots():
             raise Error("Concurrency limit reached. A follow-up puts an idle worker back to work. "
                         "Retry when a slot opens. Nothing was typed.")
@@ -1181,20 +1209,20 @@ class Project:
                    "first line READY and the new full git rev-parse HEAD, followed by checks and outcomes.")
         if not message.isprintable():
             raise Error("The notes path contains control characters. Nothing was typed.")
-        # The capacity scan and file writes took time. Status can also report idle over a draft,
-        # a suggestion or a dialog. Read the status again, then the screen, last.
-        status = json.loads(rex("block", "call", "-b", block, "program_status"))
-        reason = inventory.unsettled(inventory.records(status), worker["agent"])
-        if reason:
-            raise Error(f"The {name} worker in block {block} stopped being idle during the checks: {reason}. "
-                        "Nothing was typed.")
-        reason = inventory.prompt_problem(controls.output(rex, block), worker["agent"])
-        if reason:
-            raise Error(f"The {name} worker in block {block} does not show an empty input prompt: {reason}. "
-                        "Nothing was typed.")
         record = dict(id=uuid4().hex, state="reserved", at=int(time.time()), digest=digest, message=message)
         worker["followups"] = [*history, record]
         self.save()
+        # The capacity scan and the writes above took time. Check everything again, right before typing.
+        try:
+            reason, _ = self.worker_blocker(t, worker, session, pid)
+        except FAILURES as exc:
+            reason = f"it could not be inspected ({exc})"
+        if reason:
+            worker["followups"] = history
+            if not history:
+                del worker["followups"]
+            self.save()
+            raise Error(refusal % reason)
         try:
             rex("send", "-b", block, message)
             rex("send-key", "-b", block, "enter")

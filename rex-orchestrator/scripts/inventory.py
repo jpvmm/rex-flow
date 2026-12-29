@@ -61,13 +61,16 @@ def reported_by(records, provider):
     return [r for r in (records or []) if (r.get("effective_app") or r.get("app")) in aliases]
 
 
-def unsettled(records, provider):
-    """Name why this terminal may still act. None needs a quiet provider root and no contrary record."""
+def unsettled(records, provider, exited=False):
+    """Name why this terminal may still act. None needs a quiet provider root and no contrary record.
+
+    After the provider process exited its root record says nothing, but a child can outlive it."""
     root = next((r for r in reported_by(records, provider) if not r.get("id")), None)
-    if not root:
-        return f"no {provider} status record"
-    if root.get("state") not in ("idle", "done"):
-        return f"{provider} is {root.get('state') or 'unknown'}"
+    if not exited:
+        if not root:
+            return f"no {provider} status record"
+        if root.get("state") not in ("idle", "done"):
+            return f"{provider} is {root.get('state') or 'unknown'}"
     for row in records:
         if row is not root and row.get("state") not in ("idle", "done"):
             name = row.get("id") or row.get("effective_app") or row.get("app") or "unnamed"
@@ -75,10 +78,11 @@ def unsettled(records, provider):
     return None
 
 
-# Prompt mark, whether rules frame the composer, footer lines allowed below it and what they look like.
+# Prompt mark, whether rules frame the composer, footer lines allowed below it, and the only
+# segments a footer line may hold, joined by " · ". Any other text can be a dialog.
 COMPOSERS = {
-    "claude": ("❯", True, (0, 3), r"shift\+tab to cycle|\? for shortcuts|esc to interrupt"),
-    "codex": ("›", False, (1, 1), r"context left|\? for shortcuts|⏎ send"),
+    "claude": ("❯", True, (0, 3), r"[⏵⏸]+ [a-z ]+ on \(shift\+tab to cycle\)|\? for shortcuts"),
+    "codex": ("›", False, (1, 1), r"gpt-[\w.-]+( \w+)?|\d{1,3}% context left|\? for shortcuts"),
 }
 
 
@@ -103,7 +107,8 @@ def prompt_problem(screen, provider):
             or (framed and not below):
         return "the lines around the prompt are not an empty composer"
     rest = [line for line in below[1:] if line.strip()]
-    if not fewest <= len(rest) <= most or not all(re.search(footer, line) for line in rest):
+    if not fewest <= len(rest) <= most or not all(
+            re.fullmatch(footer, part) for line in rest for part in line.strip().split(" · ")):
         return "unrecognized text below the prompt"
     return None
 

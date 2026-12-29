@@ -63,7 +63,7 @@ class FlowTest(unittest.TestCase):
             block = args[3]
             if args[4] == "process":
                 return json.dumps(self.processes.get(block) or dict(foreground=dict(
-                    name=Path(self.tabs[block][0]).name, cwd=self.folders[block])))
+                    name=Path(self.tabs[block][0]).name, cwd=self.folders[block], pid=4000 + len(block))))
             if args[4] == "format":
                 self.assertTrue(json.loads(args[5])["trim"])
                 ready = ("✻ Worked for 2m\n\n" + "─" * 40 + "\n❯\xa0\n" + "─" * 40 + "\n  ⏵⏵ accept edits on (shift+tab to cycle)"
@@ -1387,6 +1387,19 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(len(self.tabs), 2)
         self.assertEqual(flow.Project().task("api")["review"]["sha"], first)
         Path(flow.Project().task("api")["attempts"][1]["exit_file"]).write_text("0\n")
+        for status, verdict, reason in (
+                (quiet, "", "verdict is missing or incomplete"),
+                (quiet + [dict(app="claude-code", id="child-1", state="working")], f"CHANGES {first}\nRevise.",
+                 "child child-1 is working"),
+                ([dict(app="codex", state="blocked")], f"CHANGES {first}\nRevise.", "child codex is blocked")):
+            self.status["pane-1"] = status
+            report.write_text(verdict)
+            for words in (("review", "api"), ("review", "api", "--new")):
+                with patch.dict(os.environ, {"REX_FLOW_MAX_ACTIVE": "1"}), \
+                        self.assertRaisesRegex(flow.Error, "Review attempt 2 .*block pane-1.*" + reason):
+                    self.cli(*words)
+        self.assertEqual(len(self.tabs), 2)
+        self.status["pane-1"] = [dict(app="claude-code", state="working")]
         self.cli("review", "api")
         self.assertEqual(flow.Project().task("api")["review"]["sha"], sha)
         self.assertEqual(len(self.tabs), 3)
@@ -1418,6 +1431,8 @@ class FlowTest(unittest.TestCase):
         report = Path(project.task("api")["review"]["file"])
         report.write_text(f"APPROVED {sha}\nVerified tests.")
         bound = project.task("api")["review"].pop("handoff_sha256")
+        for field in ("review_sha", "handoff_sha256"):
+            del project.task("api")["attempts"][1][field]
         project.save()
         self.settle()
         with self.assertRaisesRegex(flow.Error, "does not record which handoff"):
@@ -1430,7 +1445,7 @@ class FlowTest(unittest.TestCase):
         copy = Path(review["file"]).parent / "handoff.md"
         original = copy.read_bytes()
         copy.write_bytes(original + b"Edited copy.")
-        with self.assertRaisesRegex(flow.Error, "Handoff changed after review"):
+        with self.assertRaisesRegex(flow.Error, "reviewer's copy of the handoff is missing or changed"):
             self.cli("merge", "api")
         copy.write_bytes(original)
         self.cli("merge", "api")
@@ -1472,8 +1487,10 @@ class FlowTest(unittest.TestCase):
         refused("not verified idle at its prompt: codex is blocked", status=[dict(app="codex", state="blocked")])
         refused("child task-7 is working", status=quiet + [dict(app="codex", id="task-7", state="working")])
         refused("no codex status record", status=[dict(app="claude-code", state="idle")])
-        refused("runs zsh", processes=dict(foreground=dict(name="zsh", cwd=str(work))))
-        refused("expected codex in", processes=dict(foreground=dict(name="codex", cwd=str(self.repo))))
+        refused("runs zsh", processes=dict(foreground=dict(name="zsh", cwd=str(work), pid=7)))
+        refused("expected an identified codex process in",
+                processes=dict(foreground=dict(name="codex", cwd=str(self.repo), pid=7)))
+        refused("expected an identified codex process in", processes=dict(foreground=dict(name="codex", cwd=str(work))))
         refused("runs an unknown program", processes=dict(foreground=None))
         self.status["pane-1"] = [dict(app="claude-code", state="working")]
         refused("Concurrency limit reached", limit="1")
@@ -1580,6 +1597,10 @@ class FlowTest(unittest.TestCase):
                 ("unrecognized text below", "• Done.\n\n›\n\n\n\n  unfinished draft"),
                 ("unrecognized text below", "• Done.\n\n›\n\n  Delete the branch? Press y to confirm"),
                 ("unrecognized text below", "• Done.\n\n›"),
+                ("unrecognized text below",
+                 "• Done.\n\n›\n\n  Delete files? Press enter to confirm · ? for shortcuts"),
+                ("unrecognized text below", "• Done.\n\n›\n\n  71% context left · press y to delete"),
+                ("unrecognized text below", "• Done.\n\n›\n\n  overwrite 71% context left"),
                 ("unrecognized text below", "›\n\n" + "\n".join(f"  option {n}" for n in range(4))),
                 ("holds text", "›\n\n• Reply\n\n› again"),
             ],
@@ -1593,6 +1614,8 @@ class FlowTest(unittest.TestCase):
                 ("not an empty composer", f"❯\n{rule}\n  ? for shortcuts"),
                 ("unrecognized text below", f"{rule}\n❯\n{rule}\n\n  Delete the branch? Press y to confirm"),
                 ("unrecognized text below", f"{rule}\n❯\n{rule}\n  ? for shortcuts\n  1 shell"),
+                ("unrecognized text below", f"{rule}\n❯\n{rule}\n  Overwrite the file? · ? for shortcuts"),
+                ("unrecognized text below", f"{rule}\n❯\n{rule}\n  ⏵⏵ accept edits on (shift+tab to cycle) · esc to interrupt"),
             ],
         }
         for agent, screens in cases.items():
@@ -1614,7 +1637,7 @@ class FlowTest(unittest.TestCase):
         with patch.object(flow, "rex", side_effect=unreadable), self.assertRaisesRegex(flow.Error, "timeout"):
             self.cli("followup", "claude", "--note", "Cover empty input.")
         self.assertEqual(self.typed, [])
-        self.screens["pane-1"] = f"❯ earlier request\n\n⏺ Done.\n\n{rule}\n❯\xa0\n{rule}\n\n  ⏵⏵ accept edits on (shift+tab to cycle) · esc to interrupt"
+        self.screens["pane-1"] = f"❯ earlier request\n\n⏺ Done.\n\n{rule}\n❯\xa0\n{rule}\n\n  ⏵⏵ accept edits on (shift+tab to cycle) · ? for shortcuts"
         with patch.object(flow, "FOLLOWUP_WAIT", 0):
             self.assertIn("received", self.cli("followup", "claude", "--note", "Cover empty input."))
         self.assertEqual([call[:3] for call in self.typed], [("send", "-b", "pane-1"), ("send-key", "-b", "pane-1")])
@@ -1709,3 +1732,88 @@ class FlowTest(unittest.TestCase):
             self.assertIn("received", self.cli("followup", "api"))
         self.assertEqual(report.read_text(), "incomplete")
         self.assertEqual((flow.Project().home / "api/notes/feedback.md").read_bytes(), validated)
+
+    def test_follow_up_rechecks_the_process_right_before_typing(self):
+        self.reviewed("api", "CHANGES")
+        work = str(flow.Project().home / "api/code")
+        exit_file = Path(flow.Project().task("api")["attempts"][0]["exit_file"])
+
+        def shell():
+            self.processes["pane-0"] = dict(foreground=dict(name="zsh", cwd=work, pid=4006))
+
+        def restarted():
+            self.processes["pane-0"] = dict(foreground=dict(name="codex", cwd=work, pid=5150))
+
+        def elsewhere():
+            self.processes["pane-0"] = dict(foreground=dict(name="codex", cwd=str(self.repo), pid=4006))
+        for change, reason in ((shell, "runs zsh"), (restarted, "foreground process changed during the checks"),
+                               (elsewhere, "expected an identified codex process"),
+                               (lambda: exit_file.write_text("0\n"), "not the single live codex owner"),
+                               (lambda: self.tabs.pop("pane-0"), "not in this session")):
+            tabs = dict(self.tabs)
+
+            def during_scan(*args):
+                if args[:2] == ("block", "ls"):
+                    listing = self.rex(*args)
+                    change()
+                    return listing
+                return self.rex(*args)
+            with patch.object(flow, "rex", side_effect=during_scan), \
+                    self.assertRaisesRegex(flow.Error, reason + ".*Nothing was typed"):
+                self.cli("followup", "api")
+            self.processes.pop("pane-0", None)
+            if exit_file.exists():
+                exit_file.unlink()
+            self.tabs = tabs
+            self.assertNotIn("followups", flow.Project().task("api")["attempts"][0])
+            self.assertEqual(flow.Project().free_slots(), 16)
+        self.assertEqual(self.typed, [])
+
+    def test_older_reviewer_records_are_checked_against_the_stored_commit(self):
+        first, report = self.reviewed("api", "CHANGES")
+        project = flow.Project()
+        del project.task("api")["review"]["handoff_sha256"]
+        for field in ("review_sha", "handoff_sha256"):
+            del project.task("api")["attempts"][1][field]
+        project.save()
+        sha = self.commit(project.home / "api/code", "api.py", "v2")
+        (project.home / "api/notes/handoff.md").write_text(f"READY {sha}\nNew successful check.")
+        report.write_text("CHANGES " + "a" * 40 + "\nAbout some other commit.")
+        with self.assertRaisesRegex(flow.Error, "Review attempt 2 .*verdict is missing or incomplete"):
+            self.cli("review", "api")
+        report.write_text(f"CHANGES {first}\nRevise.")
+        self.cli("review", "api")
+        self.assertEqual(len(self.tabs), 3)
+        Path(flow.Project().task("api")["review"]["file"]).write_text(f"CHANGES {sha}\nStill wrong.")
+        self.settle()
+        third = self.commit(project.home / "api/code", "api.py", "v3")
+        (project.home / "api/notes/handoff.md").write_text(f"READY {third}\nThird check.")
+        with self.assertRaisesRegex(flow.Error, "Review attempt 2 .*does not record which commit it reviewed"):
+            self.cli("review", "api")
+        self.assertEqual(len(self.tabs), 3)
+
+    def test_review_with_damaged_evidence_is_replaced_not_reported_as_usable(self):
+        sha, report = self.reviewed("api", "APPROVED")
+        copy = report.parent / "handoff.md"
+        original = copy.read_bytes()
+        self.assertIn("already covers", self.cli("review", "api"))
+        checkout = Path(flow.Project().task("api")["attempts"][-1]["cwd"])
+        for number, damage in enumerate((lambda: copy.write_bytes(original + b"Edited."), lambda: copy.unlink(),
+                                         lambda: (checkout / "api.py").write_text("edited"),
+                                         lambda: flow.git(checkout, "checkout", "--detach", "-f", "HEAD~1")), 3):
+            damage()
+            row = self.agent_row("api")
+            if number < 5:
+                self.assertFalse(row["available"])
+                self.assertIn("reviewer's copy of the handoff is missing or changed", row["reason"])
+            with self.assertRaises(flow.Error):
+                self.cli("merge", "api")
+            self.assertNotIn("already covers", self.cli("review", "api"))
+            self.assertEqual(len(self.tabs), number)
+            task = flow.Project().task("api")
+            report = Path(task["review"]["file"])
+            report.write_text(f"APPROVED {sha}\nVerified again.")
+            copy, checkout = report.parent / "handoff.md", Path(task["attempts"][-1]["cwd"])
+            self.settle()
+            self.assertTrue(self.agent_row("api")["available"])
+        self.cli("merge", "api")
