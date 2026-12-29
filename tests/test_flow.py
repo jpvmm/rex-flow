@@ -1494,11 +1494,11 @@ class FlowTest(unittest.TestCase):
         refused("expected an identified codex process in",
                 processes=dict(foreground=dict(name="codex", cwd=str(self.repo), pid=7)))
         for pid in (None, 0, 1, -4006, True, "4006", 4006.0):
-            refused("incomplete foreground process",
+            refused("(incomplete foreground process|malformed process record)",
                     processes=dict(foreground=dict(name="codex", cwd=str(work), pid=pid)))
         for fields in (dict(name=""), dict(name=" "), dict(name=["codex"]), dict(name=None), dict(cwd="relative/path"),
                        dict(cwd=""), dict(cwd=None), dict(cwd=["/"])):
-            refused("incomplete foreground process",
+            refused("(incomplete foreground process|malformed process record)",
                     processes=dict(foreground=dict(dict(name="codex", cwd=str(work), pid=4006), **fields)))
         for reply in ([], "codex", None, dict(foreground=[]), dict(foreground="codex")):
             self.processes["pane-0"] = reply
@@ -1707,7 +1707,7 @@ class FlowTest(unittest.TestCase):
                 return reply
             with patch.dict(os.environ, {"REX_FLOW_MAX_ACTIVE": "1"}), patch.object(flow, "FOLLOWUP_WAIT", 0), \
                     patch.object(flow, "rex", side_effect=answer):
-                with self.assertRaisesRegex(flow.Error, "unconfirmed: no status change was confirmed.*codex (idle|without a status record)"):
+                with self.assertRaisesRegex(flow.Error, "unconfirmed: no status change was confirmed.*codex (idle|without one status record of its own)"):
                     self.cli("followup", "api")
                 self.assertEqual(flow.Project().task("api")["attempts"][0]["followups"][-1]["state"], "ambiguous")
                 self.status["pane-0"] = [dict(app="codex", state="idle")]
@@ -1869,33 +1869,49 @@ class FlowTest(unittest.TestCase):
 
     def test_follow_up_needs_a_screen_capture_that_reaches_the_end(self):
         self.reviewed("api", "CHANGES")
+        notes = flow.Project().home / "api/notes"
         ready = "• Done.\n\n›\n\n  71% context left"
-        tail = dict(id=7, data=ready, total=40000, eof=True)
-        accepted = (dict(content="older output", id=7, total=40000, eof=False), tail)
-        for first, blob in ((dict(content=ready, eof=False), None),
-                            (dict(content=ready, id=7), None),
-                            (dict(content=ready, id=7, total=40000, eof=False), dict(tail, eof=False)),
-                            (dict(content=ready, id=7, total=40000, eof=False), dict(tail, id=8)),
-                            (dict(content=ready, id=7, total=40000, eof=False), dict(tail, total=50000)),
-                            (dict(content=ready, id=7, total=40000, eof=False), dict(id=7, total=40000, eof=True)),
-                            accepted):
+
+        def tail(size):
+            body = "\n" + ready
+            return "y" * (size - len(body.encode())) + body
+        first = dict(content="older output", id=7, total=40000, eof=False)
+        whole = dict(id=7, data=tail(16000), total=40000, eof=True)
+        self.assertEqual(len(whole["data"].encode()), 16000)
+        small = dict(content="• Done.", id=7, total=len(ready.encode()), eof=False)
+        refused = [(dict(content=ready, eof=False), None), (dict(content=ready, id=7), None),
+                   (first, dict(whole, eof=False)), (first, dict(whole, id=8)), (first, dict(whole, total=50000)),
+                   (first, dict(id=7, total=40000, eof=True)), (first, dict(whole, data=ready)),
+                   (first, dict(whole, data=tail(15996))), (first, dict(whole, data=tail(16004))),
+                   (first, dict(whole, data=tail(8000))), (first, dict(whole, data="")),
+                   (first, dict(whole, id="7")), (first, dict(whole, id=True)), (first, dict(whole, total="40000")),
+                   (first, dict(whole, eof=1)), (first, dict(whole, data=[tail(16000)])),
+                   (small, dict(id=7, data="›\n\n  71% context left", total=small["total"], eof=True))]
+        accepted = [(first, whole), (first, dict(whole, data=tail(15997))), (first, dict(whole, data=tail(16003))),
+                    (small, dict(id=7, data=ready, total=small["total"], eof=True))]
+        for number, (reply, blob) in enumerate(refused + accepted):
+            requests = []
+
             def capture(*args):
                 if args[4:5] == ("format",):
-                    return json.dumps(first)
+                    return json.dumps(reply)
                 if args[4:5] == ("blob_read",):
-                    self.assertEqual(json.loads(args[5])["id"], 7)
+                    requests.append(json.loads(args[5]))
                     return json.dumps(blob)
                 return self.rex(*args)
             with patch.object(flow, "rex", side_effect=capture), patch.object(flow, "FOLLOWUP_WAIT", 5):
-                if (first, blob) == accepted:
-                    self.assertIn("received", self.cli("followup", "api"))
-                    break
+                if number >= len(refused):
+                    self.assertIn("received", self.cli("followup", "api", "--note", f"Case {number}."))
+                    self.assertEqual(requests, [dict(id=7, offset=max(0, reply["total"] - 16000), max_bytes=100000)])
+                    self.settle()
+                    continue
                 with self.assertRaisesRegex(flow.Error, "(do not agree|did not confirm the end|expired).*Nothing was typed"):
                     self.cli("followup", "api")
             self.assertEqual(self.typed, [])
+            self.assertEqual([p.name for p in notes.glob("followup-*")], [])
             self.assertNotIn("followups", flow.Project().task("api")["attempts"][0])
             self.assertEqual(flow.Project().free_slots(), 16)
-        self.assertEqual(len(self.typed), 2)
+        self.assertEqual(len(self.typed), 2 * len(accepted))
 
     def test_work_by_a_replacement_process_does_not_confirm_receipt(self):
         self.reviewed("api", "CHANGES")
@@ -2012,7 +2028,7 @@ class FlowTest(unittest.TestCase):
                 (lambda: self.background["pane-0"].update(label="other"), "not the single live codex owner"),
                 (unreadable, "Rex returned no foreground process"),
                 (lambda: self.processes.update({"pane-0": dict(foreground=dict(name="codex", cwd=7, pid=4006))}),
-                 "incomplete foreground process")):
+                 "malformed process record")):
             label = self.background["pane-0"]["label"]
             sent = len(self.typed)
 
@@ -2335,3 +2351,99 @@ class FlowTest(unittest.TestCase):
                     self.cli(*words)
             self.assertEqual(flow.Project().task("api")["attempts"][0]["followups"], saved)
         self.assertEqual(self.typed, [])
+
+    def test_receipt_needs_one_status_root_owned_by_the_verified_process(self):
+        self.reviewed("api", "CHANGES")
+        self.anchor_visible = True
+        self.receives = False
+        root = dict(state="idle", app="codex", effective_app="codex", owner=dict(pid=4006, name="codex"),
+                    updated_at="2026-12-29T11:47:49.888576-03:00")
+        working = dict(root, state="working")
+        conflicting = [[working, root], [root, working], [working, dict(working)],
+                       [working, dict(root, app="other", effective_app="codex")],
+                       [dict(working, owner=dict(pid=9999, name="codex"))],
+                       [dict(working, owner=dict(pid=4007))]]
+        malformed = [[dict(working, owner="codex")], [dict(working, owner=dict(pid="4006"))],
+                     [dict(working, owner=dict(pid=0))], [dict(working, owner=dict(pid=True))],
+                     [dict(working, owner=dict(pid=4006, name=["codex"]))], [dict(working, owner=[4006])],
+                     [dict(working, updated_at=7)]]
+        transport = self.rex
+        with patch.dict(os.environ, {"REX_FLOW_MAX_ACTIVE": "1"}), patch.object(flow, "FOLLOWUP_WAIT", 0):
+            for records in ([root, dict(root)], [dict(root, owner=dict(pid=9999, name="codex"))],
+                            *([dict(row, state="idle") for row in rows] for rows in malformed)):
+                self.status["pane-0"] = records
+                self.assertEqual(flow.Project().free_slots(), 0 if len(records) > 1 or records in malformed
+                                 or type(records[0].get("owner")) is not dict or records[0]["owner"].get("pid") != 9999
+                                 else 1)
+                with self.assertRaisesRegex(flow.Error, "(conflicting codex status records|belongs to another process"
+                                                        "|Invalid Rex program status).*Nothing was typed"):
+                    self.cli("followup", "api")
+            self.assertEqual(self.typed, [])
+            for count, records in enumerate(conflicting + malformed, 1):
+                self.status["pane-0"] = [dict(root)]
+
+                def after_enter(*args):
+                    reply = transport(*args)
+                    if args[0] == "send-key":
+                        self.status["pane-0"] = records
+                    return reply
+                with patch.object(flow, "rex", side_effect=after_enter):
+                    with self.assertRaisesRegex(flow.Error, "unconfirmed: no status change was confirmed.*codex "
+                                                            "(without one status record of its own|unreadable)"
+                                                            ".*Shown below.*Nothing was resent"):
+                        self.cli("followup", "api")
+                self.assertEqual(self.shown, ["pane-0"] * count)
+                self.assertEqual(flow.Project().task("api")["attempts"][0]["followups"][-1]["state"], "ambiguous")
+                self.status["pane-0"] = [dict(root)]
+                self.assertEqual(flow.Project().free_slots(), 0)
+                with self.assertRaisesRegex(flow.Error, "no confirmed receipt"):
+                    self.cli("followup", "api")
+                self.assertEqual(len(self.typed), 2 * count)
+                self.cli("followup", "api", "--cancel")
+        self.receives = True
+        shapes = ([dict(root)], [dict(root, owner=None)], [{k: v for k, v in root.items() if k != "owner"}],
+                  [dict(root, owner=dict(name="codex"))])
+        for number, accepted in enumerate(shapes):
+            self.status["pane-0"] = accepted
+            self.assertIn("received", self.cli("followup", "api", "--note", f"Accepted shape {number}."))
+
+    def test_malformed_process_reply_after_enter_leaves_receipt_unconfirmed(self):
+        self.reviewed("api", "CHANGES")
+        self.anchor_visible = True
+        work = str(flow.Project().home / "api/code")
+        good = dict(name="codex", pid=4006, cwd=work, path="/opt/codex/bin/codex")
+        replies = [dict(foreground=dict(path="/usr/bin/login", pid=4006), child="login"),
+                   dict(foreground=dict(path="/usr/bin/login", pid=4006), child=["login"]),
+                   dict(foreground=good, child=7), dict(foreground=good, child=dict(pid="79093")),
+                   dict(foreground=dict(good, path=["/opt"])), dict(foreground=dict(good, pid=4006.0)),
+                   dict(foreground=dict(good, name=None)), dict(foreground="codex"), [], None]
+        with patch.dict(os.environ, {"REX_FLOW_MAX_ACTIVE": "1"}):
+            for reply in replies:
+                self.processes["pane-0"] = reply
+                if reply:
+                    with self.assertRaisesRegex(flow.Error, "(malformed process record|no foreground process"
+                                                            "|incomplete foreground process).*Nothing was typed"):
+                        self.cli("followup", "api")
+            self.assertEqual(self.typed, [])
+            self.assertNotIn("followups", flow.Project().task("api")["attempts"][0])
+            for count, reply in enumerate(replies, 1):
+                self.processes.pop("pane-0", None)
+                transport = self.rex
+
+                def answer(*args):
+                    if args[3:5] == ("pane-0", "process") and self.status["pane-0"][0]["state"] == "working":
+                        return json.dumps(reply)
+                    return transport(*args)
+                with patch.object(flow, "rex", side_effect=answer):
+                    with self.assertRaisesRegex(flow.Error, "unconfirmed: after the input, .*(malformed process record"
+                                                            "|no foreground process|incomplete foreground process|could"
+                                                            " not be read).*Shown below.*Nothing was resent"):
+                        self.cli("followup", "api")
+                self.assertEqual(self.shown, ["pane-0"] * count)
+                self.assertEqual(flow.Project().task("api")["attempts"][0]["followups"][-1]["state"], "ambiguous")
+                self.settle()
+                self.assertEqual(flow.Project().free_slots(), 0)
+                with self.assertRaisesRegex(flow.Error, "no confirmed receipt"):
+                    self.cli("followup", "api")
+                self.assertEqual(len(self.typed), 2 * count)
+                self.cli("followup", "api", "--cancel")

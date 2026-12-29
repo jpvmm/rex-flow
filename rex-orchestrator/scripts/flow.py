@@ -1138,7 +1138,7 @@ class Project:
         if reason:
             return reason, None
         status = json.loads(rex("block", "call", "-b", block, "program_status"))
-        reason = inventory.unsettled(inventory.records(status), agent)
+        reason = inventory.unsettled(inventory.records(status), agent, pid=pid)
         if not reason and time.time() - worker["started"] < 15:
             reason = "it started less than 15 seconds ago"
         if reason:
@@ -1163,7 +1163,8 @@ class Project:
         while True:
             try:
                 status = json.loads(rex("block", "call", "-b", block, "program_status"))
-                state = inventory.root_state(inventory.records(status), agent) or "without a status record"
+                state = (inventory.root_state(inventory.records(status), agent, pid)
+                         or "without one status record of its own")
             except Exception:
                 state = "unreadable"
             # A reading that came back late may show activity that this request did not cause.
@@ -1184,8 +1185,8 @@ class Project:
             # Work started by a replacement process says nothing about the worker that was verified.
             try:
                 reason, _ = self.process_blocker(t, worker, pid)
-            except FAILURES as exc:
-                reason = f"its process could not be read ({exc})"
+            except Exception as exc:
+                reason = f"its process could not be read ({type(exc).__name__}: {exc})"
             if reason:
                 self.unconfirmed(args.id, worker, record, f"after the input, {reason}")
             record.update(state="delivered", observed=state)
@@ -1201,7 +1202,7 @@ class Project:
         shown = f"Show it with attach {target}."
         try:
             shown = controls.control(self, worker["rex_session"], rex, "attach", target, os.environ.get("REX_BLOCK"))
-        except (*FAILURES, KeyError):
+        except Exception:
             pass
         raise Error(f"Receipt of the follow-up to {name} is unconfirmed: {reason}. Worker block "
                     f"{worker['block']}. {shown} Nothing was resent and the worker process is untouched. "

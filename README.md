@@ -190,10 +190,28 @@ The review loop types into terminals and approves merges, so every value those d
 | Source | Treated as | What is checked |
 | --- | --- | --- |
 | Handoffs and review reports | Written by agents. Untrusted content. | First-line marker, commit ID, valid UTF-8 with visible text, and the recorded digest of the reviewed bytes. Embedded instructions are never executed. |
-| Rex replies (`whoami`, block list, `process`, `program_status`, `format`, `blob_read`) | Trusted for what they describe, not for their shape. | Field types, one calling pane named consistently by `REX_BLOCK` and Rex, a named program with a process ID above 1 and an absolute folder, status rows with text fields, and screen length fields that agree with the content. |
+| Rex replies (`whoami`, block list, `process`, `program_status`, `format`, `blob_read`) | Trusted for what they describe, not for their shape. | Field types, one calling pane named consistently by `REX_BLOCK` and Rex, a named program with a process ID above 1 and an absolute folder, status rows with text fields and a well-formed owner, exactly one status row of the worker's own that does not name another process as owner, a process reply whose `foreground` and `child` are well-formed objects, screen length fields that agree with the content, and a screen tail whose length matches the range from the requested offset to the end. |
 | `status.json` written by the launcher | Trusted when internally consistent. | An active review record must describe the latest reviewer attempt: role, the other known provider, report path, commit and digest. Follow-up records must have an ID and a known state. A malformed follow-up record holds its slot until someone inspects it. |
 
 Supported flows are the launcher's own commands. They never produce a review record that points at an older report, and the checks above exist so that an interrupted write, a partial upgrade or a hand edit is refused instead of trusted. This is not a defense against someone with write access to the data directory. That person can also rewrite the digests, the notes and the worktrees. Records of merged tasks are kept as written. Attempt lists are assumed to hold the objects the launcher wrote. Rex Flow does not check that Rex itself reports the truth, and separate Rex calls can still be overtaken by a change in the pane between them.
+
+Shapes seen on a real Rex 1.0.1 server, read from one worker's own pane:
+
+- `whoami --json` returns `block_id` as `block:<uuid>`, equal to `REX_BLOCK`.
+- `format` with `max_bytes` returns `content`, `total` and `eof: true`, where `total` is the UTF-8 byte length of `content`.
+- `process` returns `foreground` and `child` objects with `pid`, `name`, `path` and, for the foreground, `cwd`.
+- `program_status` returns one row without `id` for the agent, with `state`, `app`, `effective_app`, `updated_at` and `owner.pid`.
+
+Shapes that are assumed and not yet seen: a partial `format` reply with `id` and `eof: false`, the `blob_read` reply, and what `blob_read` returns when the byte offset falls inside a character. The tail check allows a difference of up to 3 bytes for that case. If Rex behaves differently, follow-ups to long screens are refused. They are not sent on weaker evidence.
+
+Shapes that Rex is not expected to produce are still refused, because a wrong guess types into a terminal: two status rows of the worker's own, an owner that differs from the foreground process, a `child` that is text, a short tail marked as the end, or a `block_id` that is a list. The tests simulate them. Their presence in the tests is not a claim that Rex sends them.
+
+The checks are not atomic. Each is a separate Rex call, so these gaps remain:
+
+- Between the screen capture and `send`, and between `send` and Enter, the person or the agent can type in the pane. The process and status are rechecked before Enter. The screen is not.
+- Process identity is a name, a folder and a process ID. A process ID can be reused, and Rex gives no start time to rule that out.
+- The owner check applies only when the status row names an owner. A row without one is accepted on provider name alone.
+- After Enter, receipt means the worker's single status row left idle while the same process stayed in the foreground. It does not prove the agent read the whole message.
 
 The optional skills are `rex-auto`, `rex-spawn`, `rex-parallel`, `rex-status`, `rex-resume`, `rex-review` and `rex-merge`. For troubleshooting, run `~/.local/bin/rex-flow doctor` inside a Rex project terminal. Use `status --offline` if the Rex socket is unavailable. Inspect existing terminals before retrying a launch with an uncertain result.
 

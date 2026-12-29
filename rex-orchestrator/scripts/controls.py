@@ -34,7 +34,7 @@ def output(rex, block, to_end=False):
         request = dict(id=more[0], offset=max(0, more[1]-16000), max_bytes=100000)
         blob = json.loads(rex("block", "call", "-b", block, "blob_read", json.dumps(request)))
         try:
-            text = checks.capture_tail(blob, *more)
+            text = checks.capture_tail(blob, *more, request["offset"])
         except ValueError:
             if to_end or not isinstance(blob, dict) or not isinstance(blob.get("data"), str):
                 raise

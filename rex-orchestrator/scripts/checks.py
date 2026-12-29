@@ -24,17 +24,27 @@ def identity(value, what):
     return value
 
 
+def text_or_absent(row, *keys):
+    return all(type(row.get(key)) in (str, type(None)) for key in keys)
+
+
+def status_row(row):
+    """One program status row, including the owner object Rex attaches to it."""
+    owner = row.get("owner") if isinstance(row, dict) else None
+    return (isinstance(row, dict) and text_or_absent(row, "app", "effective_app", "state", "updated_at")
+            and (row.get("id") is None or type(row["id"]) is str or whole(row["id"]))
+            and (owner is None or (isinstance(owner, dict) and text_or_absent(owner, "name")
+                                   and (owner.get("pid") is None or whole(owner["pid"], 2)))))
+
+
 def status_records(response):
-    """Program status rows whose app, state and id fields have the types the callers compare."""
+    """Program status rows whose every compared field, nested ones included, has its expected type."""
     if not isinstance(response, dict) or "records" not in response:
         raise ValueError("Missing Rex program status.")
     rows = response["records"]
     if rows is None:
         return []
-    if not isinstance(rows, list) or any(
-            not isinstance(row, dict)
-            or any(type(row.get(key)) not in (str, type(None)) for key in ("app", "effective_app", "state"))
-            or not (row.get("id") is None or type(row["id"]) is str or whole(row["id"])) for row in rows):
+    if not isinstance(rows, list) or not all(status_row(row) for row in rows):
         raise ValueError("Invalid Rex program status.")
     return rows
 
@@ -43,6 +53,11 @@ def process(info):
     """The reply of a terminal's process method, which must hold a foreground program."""
     if not isinstance(info, dict) or not isinstance(info.get("foreground"), dict):
         raise ValueError("Rex returned no foreground process.")
+    # Every part that is dereferenced later, so a reply like child="login" is refused here.
+    for part in (info["foreground"], info.get("child")):
+        if part is not None and not (isinstance(part, dict) and text_or_absent(part, "name", "path", "cwd")
+                                     and (part.get("pid") is None or whole(part["pid"]))):
+            raise ValueError("Rex returned a malformed process record.")
     return info
 
 
@@ -72,12 +87,17 @@ def capture(reply):
     raise ValueError("Rex returned screen capture fields that do not agree.")
 
 
-def capture_tail(blob, ident, total):
-    """Text of a blob_read reply that reaches the end of the same capture."""
+def capture_tail(blob, ident, total, offset):
+    """Text of a blob_read reply that covers the capture from the requested offset to its end.
+
+    The offset is a byte position and may fall inside a character. Rex does not document what it
+    returns then, so the length may differ from the exact byte count by less than one UTF-8
+    character (3 bytes). Anything shorter is a fragment, not the end."""
     if not isinstance(blob, dict) or type(blob.get("data")) is not str:
         raise ValueError("Terminal output expired.")
-    if (blob.get("eof") is not True or blob.get("id") != ident or type(blob["id"]) is not int
-            or blob.get("total") != total or len(blob["data"].encode("utf-8")) > total):
+    if (blob.get("eof") is not True or type(blob.get("id")) is not int or blob["id"] != ident
+            or type(blob.get("total")) is not int or blob["total"] != total
+            or abs(len(blob["data"].encode("utf-8")) - (total - offset)) > 3):
         raise ValueError("Rex did not confirm the end of the terminal screen.")
     return blob["data"]
 

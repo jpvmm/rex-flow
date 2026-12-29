@@ -54,14 +54,20 @@ def reported_by(records, provider):
     return [r for r in (records or []) if (r.get("effective_app") or r.get("app")) in aliases]
 
 
-def unsettled(records, provider, exited=False):
-    """Name why this terminal may still act. None needs a quiet provider root and no contrary record.
+def unsettled(records, provider, exited=False, pid=None):
+    """Name why this terminal may still act. None needs one quiet provider root and no contrary record.
 
-    After the provider process exited its root record says nothing, but a child can outlive it."""
-    root = next((r for r in reported_by(records, provider) if not r.get("id")), None)
+    After the provider process exited its root record says nothing, but a child can outlive it.
+    With pid, a root that names its owner must name that process."""
+    roots = [r for r in reported_by(records, provider) if not r.get("id")]
+    if len(roots) > 1:
+        return f"{len(roots)} conflicting {provider} status records"
+    root = roots[0] if roots else None
     if not exited:
         if not root:
             return f"no {provider} status record"
+        if pid is not None and (root.get("owner") or {}).get("pid") not in (None, pid):
+            return f"the {provider} status belongs to another process"
         if root.get("state") not in ("idle", "done"):
             return f"{provider} is {root.get('state') or 'unknown'}"
     for row in records:
@@ -106,18 +112,26 @@ def prompt_problem(screen, provider):
     return None
 
 
-def root_state(records, provider):
-    """State of the provider's own root record. A child or another program never stands in for it."""
-    root = next((r for r in reported_by(records, provider) if not r.get("id")), None)
-    return root.get("state") if root else None
+def root_state(records, provider, pid):
+    """State of the provider's single root record, if it does not name another process as owner.
+
+    A child, another program, a second root or another owner never stands in for it."""
+    roots = [r for r in reported_by(records, provider) if not r.get("id")]
+    if len(roots) != 1 or (roots[0].get("owner") or {}).get("pid") not in (None, pid):
+        return None
+    return roots[0].get("state")
 
 
 def activity(records, provider):
     matches = reported_by(records, provider)
     if not matches:
         return "unknown", 0
-    root = next((r for r in matches if not r.get("id")), None)
-    current = root or max(matches, key=lambda r: r.get("updated_at", ""))
+    roots = [r for r in matches if not r.get("id")]
+    if len(roots) > 1:
+        # Two roots can say working and idle at once. Neither frees a slot.
+        return "unknown", 0
+    root = roots[0] if roots else None
+    current = root or max(matches, key=lambda r: r.get("updated_at") or "")
     try:
         stamp = datetime.fromisoformat((current.get("updated_at") or "").replace("Z", "+00:00")).timestamp()
     except (ValueError, OSError, OverflowError):
