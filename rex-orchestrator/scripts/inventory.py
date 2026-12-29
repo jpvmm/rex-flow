@@ -74,6 +74,31 @@ def unsettled(records, provider):
     return None
 
 
+PROMPTS = {"claude": "❯", "codex": "›"}
+
+
+def prompt_problem(screen, provider):
+    """Name why the visible screen does not end in one empty input prompt. None means it does.
+
+    Plain text cannot tell a placeholder suggestion from a typed draft, so both are refused."""
+    lines = [line.rstrip() for line in screen.rstrip().splitlines()][-12:]
+    mark = PROMPTS[provider]
+    found = [i for i, line in enumerate(lines) if line.startswith(mark)]
+    if not found:
+        return f"no {provider} input prompt at the bottom of the screen"
+    row = found[-1]
+    if lines[row] != mark:
+        return "the prompt holds text, a suggestion or a menu choice"
+
+    def spacer(line):
+        return not line.strip("─━ ")
+    if (row and not spacer(lines[row-1])) or not all(spacer(line) for line in lines[row+1:row+2]):
+        return "text touches the prompt line"
+    if sum(1 for line in lines[row+1:] if not spacer(line)) > 3:
+        return "the prompt is not at the bottom of the screen"
+    return None
+
+
 def activity(records, provider):
     matches = reported_by(records, provider)
     if not matches:

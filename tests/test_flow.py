@@ -40,6 +40,7 @@ class FlowTest(unittest.TestCase):
         self.fail_launch = False
         self.status = {}
         self.processes = {}
+        self.screens = {}
         self.folders = {}
         self.typed = []
         self.shown = []
@@ -63,6 +64,12 @@ class FlowTest(unittest.TestCase):
             if args[4] == "process":
                 return json.dumps(self.processes.get(block) or dict(foreground=dict(
                     name=Path(self.tabs[block][0]).name, cwd=self.folders[block])))
+            if args[4] == "format":
+                self.assertTrue(json.loads(args[5])["trim"])
+                ready = ("✻ Worked for 2m\n\n" + "─" * 40 + "\n❯\xa0\n" + "─" * 40 + "\n  ⏵⏵ accept edits on"
+                         if Path(self.tabs[block][0]).name == "claude" else
+                         "• Wrote the handoff.\n\n›\n\n  gpt-5.5 · 71% context left")
+                return json.dumps(dict(content=self.screens.get(block, ready), eof=True))
             self.assertEqual(args[4], "program_status")
             return json.dumps(dict(records=self.status.get(block, [])))
         if args[0] in ("send", "send-key"):
@@ -1453,6 +1460,7 @@ class FlowTest(unittest.TestCase):
 
         def refused(reason, limit="16", **changes):
             saved = {key: getattr(self, key).get("pane-0") for key in ("status", "processes")}
+            self.screens["pane-0"] = "• Earlier turn.\n\n› Half typed draft\n\n  footer"
             for key, value in changes.items():
                 getattr(self, key)["pane-0"] = value
             with patch.dict(os.environ, {"REX_FLOW_MAX_ACTIVE": limit}), self.assertRaisesRegex(flow.Error, reason):
@@ -1496,13 +1504,19 @@ class FlowTest(unittest.TestCase):
         self.receives = False
         self.anchor_visible = True
         with patch.dict(os.environ, {"REX_FLOW_MAX_ACTIVE": "1"}), patch.object(flow, "FOLLOWUP_WAIT", 0):
-            with self.assertRaisesRegex(flow.Error, "unconfirmed: codex stayed idle.*Shown below.*Nothing was resent"):
+            launch = flow.Project().task("api")["attempts"][0]["launch_id"]
+            self.assertEqual(flow.Project().task("api")["attempts"][-1]["role"], "reviewer")
+            with self.assertRaisesRegex(flow.Error, "unconfirmed: codex stayed idle.*Worker block pane-0. "
+                                                    f"Shown below.*Nothing was resent.*logs {launch}"):
                 self.cli("followup", "api")
             self.assertEqual([call[0] for call in self.typed], ["send", "send-key"])
             self.assertEqual(self.shown, ["pane-0"])
             self.assertEqual(flow.Project().free_slots(), 0)
-            with self.assertRaisesRegex(flow.Error, "no confirmed receipt"):
+            with self.assertRaisesRegex(flow.Error, f"no confirmed receipt. Read worker block pane-0 .*attach {launch}"):
                 self.cli("followup", "api")
+            self.cli("attach", launch)
+            self.assertEqual(self.shown, ["pane-0", "pane-0"])
+            self.shown.pop()
             self.assertIn("stays queued at the concurrency limit", self.cli("spawn", "other", "claude", "Unrelated"))
             self.assertIn("Nothing was typed or closed", self.cli("followup", "api", "--cancel"))
             self.assertEqual(flow.Project().free_slots(), 1)
@@ -1522,7 +1536,9 @@ class FlowTest(unittest.TestCase):
                 raise flow.Error("timeout")
             return transport(*args)
         with patch.object(flow, "rex", side_effect=timeout):
-            with self.assertRaisesRegex(flow.Error, "Rex did not confirm the input .timeout.*Show it with attach api"):
+            launch = flow.Project().task("api")["attempts"][0]["launch_id"]
+            with self.assertRaisesRegex(flow.Error, "Rex did not confirm the input .timeout.*Worker block pane-0. "
+                                                    f"Show it with attach {launch}"):
                 self.cli("followup", "api")
             with self.assertRaisesRegex(flow.Error, "no confirmed receipt"):
                 self.cli("followup", "api")
@@ -1546,3 +1562,50 @@ class FlowTest(unittest.TestCase):
         self.assertNotIn("empty input", message)
         self.assertEqual(self.typed[1][3], "enter")
         self.assertFalse((notes / "feedback.md").exists())
+
+    def test_follow_up_reads_the_screen_and_needs_one_empty_prompt(self):
+        rule = "─" * 40
+        cases = {
+            "codex": [
+                ("holds text", "• Done.\n\n› Fix the other bug too\n\n  71% context left"),
+                ("holds text", "• Done.\n\n› Summarize recent commits\n\n  ? for shortcuts"),
+                ("holds text", "  Allow command?\n\n› 1. Yes, proceed\n  2. No\n\n  Press enter to confirm"),
+                ("no codex input prompt", "user@host project % "),
+                ("no codex input prompt", "• Running tests\n  esc to interrupt"),
+                ("no codex input prompt", ""),
+                ("no codex input prompt", rule + "\n❯\n" + rule),
+                ("text touches the prompt line", "• Done.\n\n›\n  second line of a draft\n\n  footer"),
+                ("text touches the prompt line", "  Pick one\n›\n\n  footer"),
+                ("not at the bottom", "›\n\n" + "\n".join(f"  option {n}" for n in range(4))),
+                ("holds text", "›\n\n• Reply\n\n› again"),
+            ],
+            "claude": [
+                ("holds text", f"{rule}\n❯ draft\n{rule}\n  ? for shortcuts"),
+                ("holds text", " Do you want to proceed?\n❯ 1. Yes\n  2. No\n\n Esc to cancel"),
+                ("no claude input prompt", "• Done.\n\n›\n\n  footer"),
+                ("text touches the prompt line", f"{rule}\n❯\n  continued draft\n{rule}"),
+            ],
+        }
+        for agent, screens in cases.items():
+            self.cli("spawn", agent, agent, "Add endpoint")
+            self.settle()
+            block = flow.Project().task(agent)["attempts"][0]["block"]
+            for reason, screen in screens:
+                self.screens[block] = screen
+                with self.assertRaisesRegex(flow.Error, "does not show an empty input prompt: .*" + reason
+                                            + ".*Nothing was typed"):
+                    self.cli("followup", agent, "--note", "Cover empty input.")
+            self.assertNotIn("followups", flow.Project().task(agent)["attempts"][0])
+        self.assertEqual(self.typed, [])
+
+        def unreadable(*args):
+            if args[4:5] == ("format",):
+                raise flow.Error("timeout")
+            return self.rex(*args)
+        with patch.object(flow, "rex", side_effect=unreadable), self.assertRaisesRegex(flow.Error, "timeout"):
+            self.cli("followup", "claude", "--note", "Cover empty input.")
+        self.assertEqual(self.typed, [])
+        self.screens["pane-1"] = f"❯ earlier request\n\n⏺ Done.\n\n{rule}\n❯\xa0\n{rule}\n  ⏵⏵ accept edits on\n  1 shell"
+        with patch.object(flow, "FOLLOWUP_WAIT", 0):
+            self.assertIn("received", self.cli("followup", "claude", "--note", "Cover empty input."))
+        self.assertEqual([call[:3] for call in self.typed], [("send", "-b", "pane-1"), ("send-key", "-b", "pane-1")])

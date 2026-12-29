@@ -1077,15 +1077,16 @@ class Project:
     def unconfirmed(self, name, worker, record, reason):
         record["state"] = "ambiguous"
         self.save()
-        shown = f"Show it with attach {name}."
+        # The task ID selects the latest attempt, which can be a reviewer. Name the worker itself.
+        target = worker.get("launch_id") or worker["block"]
+        shown = f"Show it with attach {target}."
         try:
-            shown = controls.control(self, worker["rex_session"], rex, "attach",
-                                     worker.get("launch_id") or worker["block"], os.environ.get("REX_BLOCK"))
+            shown = controls.control(self, worker["rex_session"], rex, "attach", target, os.environ.get("REX_BLOCK"))
         except (*FAILURES, KeyError):
             pass
-        raise Error(f"Receipt of the follow-up to {name} is unconfirmed: {reason}. Block {worker['block']}. "
-                    f"{shown} Nothing was resent and the worker process is untouched. Read the pane. "
-                    f"The slot stays reserved until followup {name} --cancel.")
+        raise Error(f"Receipt of the follow-up to {name} is unconfirmed: {reason}. Worker block "
+                    f"{worker['block']}. {shown} Nothing was resent and the worker process is untouched. "
+                    f"Read that pane, or logs {target}. The slot stays reserved until followup {name} --cancel.")
 
     def send_followup(self, args):
         t = self.task(args.id)
@@ -1103,8 +1104,9 @@ class Project:
                   "to learn whether the earlier message arrived before sending another.")
             return None
         if open_request:
-            raise Error(f"Follow-up {len(history)} to {name} has no confirmed receipt. Read block "
-                        f"{worker.get('block')} first (attach {name}). Nothing is resent automatically. "
+            raise Error(f"Follow-up {len(history)} to {name} has no confirmed receipt. Read worker block "
+                        f"{worker.get('block')} first (attach {worker.get('launch_id') or worker.get('block')}). "
+                        "Nothing is resent automatically. "
                         f"After checking, release it with followup {name} --cancel.")
         note = args.note.strip()
         if len(note) > 12000 or "\0" in note:
@@ -1168,6 +1170,11 @@ class Project:
                    "first line READY and the new full git rev-parse HEAD, followed by checks and outcomes.")
         if not message.isprintable():
             raise Error("The notes path contains control characters. Nothing was typed.")
+        # Status can report idle over a draft, a suggestion or a dialog. Read the screen last.
+        reason = inventory.prompt_problem(controls.output(rex, block), worker["agent"])
+        if reason:
+            raise Error(f"The {name} worker in block {block} does not show an empty input prompt: {reason}. "
+                        "Nothing was typed.")
         record = dict(id=uuid4().hex, state="reserved", at=int(time.time()), digest=digest, message=message)
         worker["followups"] = [*history, record]
         self.save()
