@@ -630,9 +630,17 @@ class Project:
 
     def check_approval(self, task, sha, data):
         """Accept only an approval of this commit and of these exact handoff bytes."""
-        name, (r, _) = task["id"], self.review_record(task)
+        name, (r, run) = task["id"], self.review_record(task)
         if sha != r["sha"] or verdict(r["file"], sha) != "APPROVED":
             raise Error("Missing, negative or stale review. Review the current commit first.")
+        # The reviewer read this checkout. If it moved or changed, the verdict describes other code.
+        try:
+            moved = head(run["cwd"]) != sha
+        except Exception:
+            moved = True
+        if moved:
+            raise Error(f"The review checkout moved. Review the exact task commit again with review {name}.")
+        clean(run["cwd"])
         if "handoff_sha256" not in r:
             raise Error("This approval does not record which handoff it covered. "
                         f"Run review {name} for a review bound to the current evidence.")
@@ -647,6 +655,10 @@ class Project:
         if data is None:
             data = self.handoff_bytes(task, sha)
         merged = task["state"] == "merged"
+        # The worker can commit between the selection of a commit and this read. The bytes above were
+        # read first, so an unchanged checkout here means they belonged to this commit.
+        if not merged and self.checked_head(task) != sha:
+            raise Error(f"Task {task['id']} moved to a new commit. Its handoff and review must cover it first.")
         if not merged and (task["state"] == "reviewing" or task.get("review") is not None):
             self.check_approval(task, sha, data)
         if merged and "handoff_sha256" in task:

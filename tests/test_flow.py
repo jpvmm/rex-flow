@@ -2597,3 +2597,89 @@ class FlowTest(unittest.TestCase):
                     self.assertEqual(len(self.typed) - sent, inputs)
                     self.assertEqual(self.shown, ["pane-0"] if visible and fail != "label" else [])
                     self.cli("followup", "api", "--cancel")
+
+    def test_dispatch_rechecks_an_unmerged_source_when_it_takes_the_handoff(self):
+        first, _ = self.reviewed("api", "APPROVED")
+        project = flow.Project()
+        work, notes = project.home / "api/code", project.home / "api/notes"
+        transport = self.rex
+        moves = dict(
+            dirty=lambda: (work / "draft.txt").write_text("unsaved"),
+            detached=lambda: flow.git(work, "checkout", "-q", "--detach"),
+            handoff=lambda: (notes / "handoff.md").write_text(f"READY {first}\nPassed other checks."),
+            commit=lambda: self.commit(work, "api.py", "v2"))
+        undo = dict(dirty=lambda: (work / "draft.txt").unlink(),
+                    detached=lambda: flow.git(work, "checkout", "-q", "rex/api"),
+                    handoff=lambda: (notes / "handoff.md").write_text(f"READY {first}\nPassed checks."))
+        for name, move in moves.items():
+            state = dict(done=False)
+
+            def racing(*args):
+                if args[:2] == ("block", "ls") and not state["done"]:
+                    state["done"] = True
+                    move()
+                return transport(*args)
+            panes = len(self.tabs)
+            with patch.object(flow, "rex", side_effect=racing), \
+                    self.assertRaisesRegex(flow.Error, "Some tasks are still queued"):
+                self.cli("spawn", name, "codex", "Client", "--reuse-from", "api")
+            self.assertTrue(state["done"])
+            self.assertEqual(flow.Project().task(name)["state"], "queued")
+            self.assertEqual(len(self.tabs), panes)
+            self.assertFalse((project.home / name).exists())
+            if name in undo:
+                undo[name]()
+                self.assertTrue(self.agent_row("api")["available"])
+        second = flow.head(work)
+        self.assertNotEqual(second, first)
+        self.assertFalse(self.agent_row("api")["available"])
+        with self.assertRaisesRegex(flow.Error, "Expected READY"):
+            self.cli("merge", "api")
+        (notes / "handoff.md").write_text(f"READY {second}\nPassed checks again.")
+        self.cli("review", "api")
+        Path(flow.Project().task("api")["review"]["file"]).write_text(f"APPROVED {second}\nVerified.")
+        self.settle()
+        self.cli("run")
+        for name in moves:
+            task = flow.Project().task(name)
+            self.assertEqual(task["state"], "dispatched")
+            prompt = "".join(p.read_text() for p in (project.home / name / "notes").iterdir() if p.is_file())
+            self.assertIn(second, prompt)
+            self.assertNotIn(first, prompt)
+        self.settle()
+        self.cli("merge", "api")
+        self.commit(work, "api.py", "v3")
+        self.cli("spawn", "later", "codex", "Later", "--reuse-from", "api")
+        self.assertEqual(flow.Project().task("later")["state"], "dispatched")
+
+    def test_approval_needs_the_review_checkout_at_the_reviewed_commit(self):
+        sha, _ = self.reviewed("api", "APPROVED")
+        project = flow.Project()
+        base = project.task("api")["base"]
+        for number, damage in enumerate(("moved", "dirty", "missing")):
+            snapshot = Path(flow.Project().task("api")["attempts"][-1]["cwd"])
+            self.assertTrue(self.agent_row("api")["available"])
+            if damage == "moved":
+                flow.git(snapshot, "checkout", "-q", "--detach", base)
+            elif damage == "dirty":
+                (snapshot / "extra.txt").write_text("edited after review")
+            else:
+                flow.git(self.repo, "worktree", "remove", "--force", str(snapshot))
+            row = self.agent_row("api")
+            self.assertFalse(row["available"], row)
+            self.assertRegex(row["reason"], "review checkout moved|Commit or set aside changes")
+            with self.assertRaisesRegex(ValueError, "unavailable"):
+                self.cli("spawn", f"client{number}", "codex", "Client", "--reuse-from", "api")
+            self.assertNotIn(f"client{number}", flow.Project().tasks)
+            target = flow.head(self.repo)
+            with self.assertRaisesRegex(flow.Error, "review checkout moved|Commit or set aside changes"):
+                self.cli("merge", "api")
+            self.assertEqual(flow.head(self.repo), target)
+            panes = len(self.tabs)
+            self.assertNotIn("already covers", self.cli("review", "api"))
+            self.assertEqual(len(self.tabs), panes + 1)
+            Path(flow.Project().task("api")["review"]["file"]).write_text(f"APPROVED {sha}\nVerified again.")
+            self.settle()
+        self.assertTrue(self.agent_row("api")["available"])
+        self.cli("merge", "api")
+        self.assertEqual(flow.Project().task("api")["state"], "merged")
