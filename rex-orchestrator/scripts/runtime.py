@@ -196,9 +196,9 @@ def capacity(project, rex, active_blocks, errors, readings=None):
                     available -= 1
                 continue
             state, _ = activity(rows, run["agent"])
-            # A quiet agent with a busy child still occupies its terminal.
-            if any(row.get("state") not in ("idle", "done") for row in rows):
-                state = "working" if state in ("idle", "done") else state
+            # Only one quiet row of the provider's own, with no busy child, releases the slot.
+            if unsettled(rows, run["agent"]):
+                state = "unknown"
         except errors:
             state = "unknown"
         if state not in ("idle", "done") or (

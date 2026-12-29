@@ -2782,3 +2782,35 @@ class FlowTest(unittest.TestCase):
             self.assertEqual([call[0] for call in self.typed], ["send", "send-key"])
             self.assertIn("already delivered", self.cli("followup", "api"))
             self.assertEqual(len(self.typed), 2)
+
+    def test_live_agent_without_its_own_status_row_keeps_its_slot(self):
+        self.reviewed("api", "CHANGES")
+        reviewer = flow.Project().task("api")["attempts"][-1]
+        block, exit_file = reviewer["block"], Path(reviewer["exit_file"])
+        notes = flow.Project().home / "api/notes"
+        root = dict(app="claude", state="idle")
+        with patch.dict(os.environ, {"REX_FLOW_MAX_ACTIVE": "1"}), patch.object(flow, "FOLLOWUP_WAIT", 5):
+            for rows in ([], [dict(app="claude", id="child-1", state="idle")],
+                         [dict(app="claude", id="child-1", state="done")],
+                         [dict(app="claude-code", id="child-1", state="idle")],
+                         [dict(app="npm", id=7, state="done")], [dict(app="codex", state="idle")],
+                         [root, dict(root)], [dict(root, state="unknown")], [dict(root, state=None)]):
+                self.status[block] = rows
+                self.assertEqual(flow.Project().free_slots(), 0, rows)
+                with self.assertRaisesRegex(flow.Error, "Concurrency limit reached.*Nothing was typed"):
+                    self.cli("followup", "api")
+            self.assertEqual(self.typed, [])
+            self.assertNotIn("followups", flow.Project().task("api")["attempts"][0])
+            self.assertEqual([p.name for p in notes.glob("followup-*")], [])
+            for rows in ([root], [dict(root, state="done")], [root, dict(app="claude", id="child-1", state="done")]):
+                self.status[block] = rows
+                self.assertEqual(flow.Project().free_slots(), 1, rows)
+            with patch.object(flow.time, "time", return_value=reviewer["started"] + 5):
+                self.assertEqual(flow.Project().free_slots(), 0)
+                self.status[block] = [dict(root, state="done")]
+                self.assertEqual(flow.Project().free_slots(), 1)
+            exit_file.write_text("0\n")
+            self.status[block] = [dict(app="claude", id="child-1", state="done")]
+            self.assertEqual(flow.Project().free_slots(), 1)
+            self.assertIn("received", self.cli("followup", "api"))
+            self.assertEqual([call[0] for call in self.typed], ["send", "send-key"])
