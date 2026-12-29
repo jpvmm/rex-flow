@@ -95,7 +95,7 @@ def choices(rex, session, errors):
             data = json.loads(rex("block", "call", "-b", pane["block_id"], "process"))
         except errors:
             continue
-        fg = data.get("foreground") or {}
+        fg = runtime.foreground(data)
         folder = fg.get("cwd")
         if not folder or not Path(folder).is_absolute() or not Path(folder).is_dir():
             continue

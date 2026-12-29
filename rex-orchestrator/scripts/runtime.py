@@ -2,6 +2,7 @@
 
 import json
 import os
+import subprocess
 import time
 from pathlib import Path
 from uuid import uuid4
@@ -23,6 +24,31 @@ fi
 (setopt noclobber; umask 077; printf '%d\n' "$code" > "$status_file")
 exit "$code"
 '''
+
+
+def foreground(info):
+    """Resolve a local terminal's process, including macOS login-wrapped commands."""
+    process = info.get("foreground") or {}
+    pid = process.get("pid")
+    if (process.get("cwd") or process.get("path") != "/usr/bin/login"
+            or type(pid) is not int or pid <= 1 or (info.get("child") or {}).get("pid") != pid):
+        return process
+
+    # login may own the foreground group. Only accept its single direct child
+    # in our account and in that group. Never inspect command arguments.
+    try:
+        raw = subprocess.check_output(
+            ["/usr/sbin/lsof", "-nP", "-a", "-g", str(pid), "-u", str(os.getuid()),
+             "-d", "cwd", "-F0pcRfn"], stderr=subprocess.DEVNULL, timeout=2)
+        owner, file, end = raw.split(b"\0\n")
+        fields = {part[:1]: part[1:] for part in (owner + b"\0" + file).split(b"\0")}
+        if (end or int(fields[b"R"]) != pid or fields[b"f"] != b"cwd"
+                or not fields[b"n"].startswith(b"/")):
+            return process
+        return {"pid": int(fields[b"p"]), "name": os.fsdecode(fields[b"c"]),
+                "cwd": os.fsdecode(fields[b"n"])}
+    except (OSError, subprocess.SubprocessError, KeyError, ValueError):
+        return process
 
 
 def api(rex, session, method, **fields):
