@@ -2,6 +2,7 @@
 
 import json
 
+import checks
 import runtime
 
 
@@ -23,20 +24,21 @@ def resolve(project, name):
 def output(rex, block, to_end=False):
     """Recent terminal lines for display. With to_end, fail unless Rex confirms they reach the end."""
     reply = json.loads(rex("block", "call", "-b", block, "format", '{"trim":true,"max_bytes":32768}'))
-    if not isinstance(reply, dict) or not isinstance(reply.get("content"), str):
-        raise ValueError("Terminal output unavailable.")
-    text = reply["content"]
-    partial = "id" in reply or reply.get("eof", True) is not True
-    if partial and all(type(reply.get(key)) is int and reply[key] > 0 for key in ("id", "total")):
-        request = dict(id=reply["id"], offset=max(0, reply["total"]-16000), max_bytes=100000)
+    try:
+        text, more = checks.capture(reply)
+    except ValueError:
+        if to_end or not isinstance(reply, dict) or not isinstance(reply.get("content"), str):
+            raise
+        text, more = reply["content"], None
+    if more:
+        request = dict(id=more[0], offset=max(0, more[1]-16000), max_bytes=100000)
         blob = json.loads(rex("block", "call", "-b", block, "blob_read", json.dumps(request)))
-        if not isinstance(blob, dict) or not isinstance(blob.get("data"), str):
-            raise ValueError("Terminal output expired.")
-        text = blob["data"]
-        partial = (blob.get("eof") is not True or blob.get("id") != reply["id"]
-                   or blob.get("total") != reply["total"])
-    if to_end and partial:
-        raise ValueError("Rex did not confirm the end of the terminal screen.")
+        try:
+            text = checks.capture_tail(blob, *more)
+        except ValueError:
+            if to_end or not isinstance(blob, dict) or not isinstance(blob.get("data"), str):
+                raise
+            text = blob["data"]
     return "\n".join("".join(c for c in line if c.isprintable()) for line in text.splitlines()[-60:])
 
 

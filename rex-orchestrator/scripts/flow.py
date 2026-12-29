@@ -18,6 +18,7 @@ import tempfile
 import time
 from uuid import uuid4
 
+import checks
 import council
 import conversations
 import delegation
@@ -619,10 +620,18 @@ class Project:
             raise Error(f"Expected READY {sha} and verification evidence in {path}")
         return data
 
+    def review_record(self, task):
+        """The review record with the reviewer attempt it describes, or a refusal if they disagree."""
+        try:
+            return checks.review(task, HOSTS)
+        except ValueError as exc:
+            raise Error(f"Missing, negative or stale review: {exc}. Run review {task['id']} "
+                        "for a new review.") from None
+
     def check_approval(self, task, sha, data):
         """Accept only an approval of this commit and of these exact handoff bytes."""
-        name, r = task["id"], task.get("review")
-        if not r or r["agent"] == task["agent"] or sha != r["sha"] or verdict(r["file"], sha) != "APPROVED":
+        name, (r, _) = task["id"], self.review_record(task)
+        if sha != r["sha"] or verdict(r["file"], sha) != "APPROVED":
             raise Error("Missing, negative or stale review. Review the current commit first.")
         if "handoff_sha256" not in r:
             raise Error("This approval does not record which handoff it covered. "
@@ -638,7 +647,7 @@ class Project:
         if data is None:
             data = self.handoff_bytes(task, sha)
         merged = task["state"] == "merged"
-        if not merged and (task["state"] == "reviewing" or task.get("review")):
+        if not merged and (task["state"] == "reviewing" or task.get("review") is not None):
             self.check_approval(task, sha, data)
         if merged and "handoff_sha256" in task:
             intact = task["handoff_sha256"] == hashlib.sha256(data).hexdigest()
@@ -674,14 +683,16 @@ class Project:
                         continue
                     sha = self.checked_head(task)
                     review = task.get("review")
-                    if review and (review["sha"] != sha or verdict(review["file"], sha) != "APPROVED"):
-                        row["reason"] = "Review is pending, stale or requests changes."
-                        continue
+                    if review is not None or task["state"] == "reviewing":
+                        review, _ = self.review_record(task)
+                        if review["sha"] != sha or verdict(review["file"], sha) != "APPROVED":
+                            row["reason"] = "Review is pending, stale or requests changes."
+                            continue
                     git(self.root, "merge-base", "--is-ancestor", task["base"], "HEAD")
                     reason = ("Approved but unmerged." if review else "Ready, unreviewed and unmerged.") + \
                         " Reuse knowledge only. Queue code dependencies with after."
                 self.bound_report(task, sha)
-                row["reviewed"] = task["state"] == "merged" or bool(task.get("review"))
+                row["reviewed"] = task["state"] == "merged" or task.get("review") is not None
                 paths = git(self.root, "diff", "--name-only", "-z", task["base"], sha)
                 session = worker_context.conversation(worker, task["id"])
                 row.update(available=True, commit=sha, files=paths.rstrip("\0").split("\0") if paths else [],
@@ -1042,8 +1053,11 @@ class Project:
 
     def review_exists(self, t, sha, evidence, live, new):
         """Answer a repeated request with the intact review that already covers this commit and handoff."""
-        r, latest = t.get("review"), t["attempts"][-1]
-        if (new or t["state"] != "reviewing" or not r or latest["role"] != "reviewer" or r["sha"] != sha
+        try:
+            r, latest = self.review_record(t)
+        except Error:
+            return False
+        if (new or t["state"] != "reviewing" or r["sha"] != sha
                 or r.get("handoff_sha256") != hashlib.sha256(evidence).hexdigest()):
             return False
         result = verdict(r["file"], sha)
@@ -1064,10 +1078,12 @@ class Project:
 
     def reviewer_busy(self, t, run):
         """Name why an open reviewer terminal still holds the review. None means it finished and is quiet."""
-        sha, r = run.get("review_sha"), t.get("review")
-        if not sha and r and r["file"] == run["output"]:
-            sha = r["sha"]
+        sha = run.get("review_sha")
         if not sha:
+            with contextlib.suppress(ValueError):
+                r, latest = checks.review(t, HOSTS)
+                sha = r["sha"] if latest is run else None
+        if type(sha) is not str or not checks.COMMIT.fullmatch(sha):
             return "it does not record which commit it reviewed, so its verdict cannot be checked"
         if not verdict(run["output"], sha):
             return "its verdict is missing or incomplete"
@@ -1082,16 +1098,13 @@ class Project:
         work, agent = self.work(t), worker["agent"]
         if runtime.exit_status(worker) is not None:
             return "its provider process exited", None
-        info = json.loads(rex("block", "call", "-b", worker["block"], "process"))
-        if not isinstance(info, dict) or not isinstance(info.get("foreground"), dict):
-            return "Rex returned no foreground process for it", None
-        program = runtime.foreground(info)
-        cwd, pid = program.get("cwd"), program.get("pid")
-        # PID 0 and 1 are never an agent. A repeated placeholder would prove nothing about identity.
-        if (program.get("name") != agent or type(pid) is not int or pid <= 1 or not isinstance(cwd, str) or not cwd
-                or Path(cwd).resolve() != work.resolve()):
-            return (f"it runs {program.get('name') or 'an unknown program'} in {cwd or 'an unknown folder'}, "
-                    f"expected an identified {agent} process in {work}"), None
+        try:
+            info = checks.process(json.loads(rex("block", "call", "-b", worker["block"], "process")))
+            name, pid, cwd = checks.program(runtime.foreground(info))
+        except ValueError as exc:
+            return str(exc).rstrip("."), None
+        if name != agent or Path(cwd).resolve() != work.resolve():
+            return f"it runs {name} in {cwd}, expected an identified {agent} process in {work}", None
         if before is not None and pid != before:
             return "its foreground process is no longer the one that was verified", None
         return None, pid
@@ -1151,7 +1164,7 @@ class Project:
             try:
                 status = json.loads(rex("block", "call", "-b", block, "program_status"))
                 state = inventory.root_state(inventory.records(status), agent) or "without a status record"
-            except FAILURES:
+            except Exception:
                 state = "unreadable"
             # A reading that came back late may show activity that this request did not cause.
             late = time.monotonic() > deadline
@@ -1160,7 +1173,8 @@ class Project:
             time.sleep(FOLLOWUP_POLL)
         with self.locked():
             t = self.task(args.id)
-            worker = next((run for run in t["attempts"] if (run.get("followups") or [{}])[-1].get("id") == token), None)
+            worker = next((run for run in t["attempts"] if checks.followups(run)[-1:]
+                           and run["followups"][-1]["id"] == token), None)
             if not worker or worker["followups"][-1]["state"] != "reserved":
                 raise Error("The follow-up record changed while waiting. Check status before acting.")
             record = worker["followups"][-1]
@@ -1198,7 +1212,7 @@ class Project:
         name, worker = t["id"], worker_context.last_worker(t)
         if not worker:
             raise Error("This task has no worker attempt. Use run for queued tasks.")
-        history = worker.get("followups", [])
+        history = checks.followups(worker)
         last = history[-1] if history else {}
         # A resume can leave the reservation on an earlier worker attempt.
         held = [run for run in t["attempts"] if runtime.reserved(run)]
@@ -1218,7 +1232,7 @@ class Project:
         note = args.note.strip()
         if len(note) > 12000 or "\0" in note:
             raise Error("Keep the note under 12000 characters.")
-        r = t.get("review")
+        r = self.review_record(t)[0] if t.get("review") is not None else None
         feedback = read_bytes(r["file"]) if r else None
         if r and not verdict(r["file"], r["sha"], feedback):
             feedback = None
@@ -1237,10 +1251,16 @@ class Project:
         if not block or worker.get("rex_session", session) != session:
             raise Error(f"The {name} worker is recorded in session {worker.get('rex_session', 'unknown')}, "
                         "not this one. Nothing was typed.")
-        caller = os.environ.get("REX_BLOCK") or json.loads(rex("whoami", "--json")).get("block_id")
-        if not caller:
+        try:
+            # The environment and Rex must name one pane. A malformed or conflicting answer names none.
+            location = json.loads(rex("whoami", "--json"))
+            named = {checks.identity(value, "calling terminal")
+                     for value in (os.environ.get("REX_BLOCK"), location.get("block_id")) if value not in (None, "")}
+            caller, = named
+        except Exception as exc:
             raise Error("Rex did not identify the calling terminal, so it cannot be told apart from the "
-                        "worker. Run this from the coordinator pane. Nothing was typed.")
+                        f"worker ({type(exc).__name__}: {exc}). Run this from the coordinator pane. "
+                        "Nothing was typed.") from None
         refusal = f"The {name} worker in block {block} cannot take a follow-up: %s. Nothing was typed."
         reason, pid = self.inspect_worker(t, worker, session, caller)
         if reason:
@@ -1250,7 +1270,7 @@ class Project:
                         "Retry when a slot opens. Nothing was typed.")
 
         # Notes belong to the task, not to one attempt, and a saved instruction is never replaced.
-        number = 1 + sum(len(run.get("followups", [])) for run in t["attempts"])
+        number = 1 + sum(len(checks.followups(run)) for run in t["attempts"])
         while any((notes / name).exists() or (notes / name).is_symlink()
                   for name in (f"followup-{number}.md", f"followup-{number}-review.md")):
             number += 1

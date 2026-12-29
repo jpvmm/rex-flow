@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 import time
 
+import checks
 import native
 import runtime
 
@@ -45,15 +46,7 @@ class Agent:
                 or (old and self.origin == "native" and self.state in ("idle", "error", "unknown")))
 
 
-def records(response):
-    if not isinstance(response, dict) or "records" not in response:
-        raise ValueError("Missing Rex program status.")
-    rows = response["records"]
-    if rows is None:
-        return []
-    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
-        raise ValueError("Invalid Rex program status.")
-    return rows
+records = checks.status_records
 
 
 def reported_by(records, provider):
@@ -103,8 +96,8 @@ def prompt_problem(screen, provider):
     def edge(line):
         return bool(line) and not line.strip("─") if framed else not line
     below = lines[row+1:]
-    if (row and not edge(lines[row-1])) or (framed and not row) or (below and not edge(below[0])) \
-            or (framed and not below):
+    # Both neighbors must be in the capture. A prompt on its first or last line shows too little.
+    if not row or not below or not edge(lines[row-1]) or not edge(below[0]):
         return "the lines around the prompt are not an empty composer"
     rest = [line for line in below[1:] if line.strip()]
     if not fewest <= len(rest) <= most or not all(

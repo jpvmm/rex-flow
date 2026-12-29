@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
+import checks
 from project_memory import local_file
 
 # No read after failure: nobody may be looking at this terminal.
@@ -156,7 +157,12 @@ def limit():
 
 def reserved(run):
     """A follow-up holds its slot until receipt is confirmed or the request is withdrawn."""
-    return (run.get("followups") or [{}])[-1].get("state") in ("reserved", "ambiguous")
+    try:
+        rows = checks.followups(run)
+    except ValueError:
+        # An unreadable record may be an unresolved request. Hold the slot until someone looks.
+        return True
+    return bool(rows) and rows[-1]["state"] in ("reserved", "ambiguous")
 
 
 def capacity(project, rex, active_blocks, errors):
