@@ -90,14 +90,18 @@ def capture(reply):
 def capture_tail(blob, ident, total, offset):
     """Text of a blob_read reply that covers the capture from the requested offset to its end.
 
-    The offset is a byte position and may fall inside a character. Rex does not document what it
-    returns then, so the length may differ from the exact byte count by less than one UTF-8
-    character (3 bytes). Anything shorter is a fragment, not the end."""
+    The offset is a byte position and may fall inside a character. Rex 1.0.1 then replaces each
+    dangling continuation byte with U+FFFD, which adds two bytes apiece (measured: 4 extra after
+    the first byte of a three-byte character, 2 extra after its second). So the length is exact,
+    or longer by two bytes for each of up to three leading replacement characters. Anything
+    shorter is a fragment, not the end."""
     if not isinstance(blob, dict) or type(blob.get("data")) is not str:
         raise ValueError("Terminal output expired.")
     if (blob.get("eof") is not True or type(blob.get("id")) is not int or blob["id"] != ident
-            or type(blob.get("total")) is not int or blob["total"] != total
-            or abs(len(blob["data"].encode("utf-8")) - (total - offset)) > 3):
+            or type(blob.get("total")) is not int or blob["total"] != total):
+        raise ValueError("Rex did not confirm the end of the terminal screen.")
+    extra = len(blob["data"].encode("utf-8")) - (total - offset)
+    if extra not in (0, 2, 4, 6) or (extra and (not offset or not blob["data"].startswith("\ufffd" * (extra // 2)))):
         raise ValueError("Rex did not confirm the end of the terminal screen.")
     return blob["data"]
 

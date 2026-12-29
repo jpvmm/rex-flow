@@ -1882,12 +1882,21 @@ class FlowTest(unittest.TestCase):
         refused = [(dict(content=ready, eof=False), None), (dict(content=ready, id=7), None),
                    (first, dict(whole, eof=False)), (first, dict(whole, id=8)), (first, dict(whole, total=50000)),
                    (first, dict(id=7, total=40000, eof=True)), (first, dict(whole, data=ready)),
-                   (first, dict(whole, data=tail(15996))), (first, dict(whole, data=tail(16004))),
+                   (first, dict(whole, data=tail(15999))), (first, dict(whole, data=tail(16001))),
+                   (first, dict(whole, data=tail(15997))), (first, dict(whole, data=tail(16003))),
+                   (first, dict(whole, data=tail(16002))), (first, dict(whole, data=tail(16004))),
+                   (first, dict(whole, data="\ufffd" + tail(15998))),
+                   (first, dict(whole, data="\ufffd" + tail(16001))), (first, dict(whole, data="\ufffd" * 4 + tail(15996))),
+                   (first, dict(whole, data="y\ufffd" + tail(15998))), (first, dict(whole, data="─" + tail(15999))),
+                   (small, dict(id=7, data="\ufffd\n\n" + ready[1:], total=small["total"], eof=True)),
                    (first, dict(whole, data=tail(8000))), (first, dict(whole, data="")),
                    (first, dict(whole, id="7")), (first, dict(whole, id=True)), (first, dict(whole, total="40000")),
                    (first, dict(whole, eof=1)), (first, dict(whole, data=[tail(16000)])),
                    (small, dict(id=7, data="›\n\n  71% context left", total=small["total"], eof=True))]
-        accepted = [(first, whole), (first, dict(whole, data=tail(15997))), (first, dict(whole, data=tail(16003))),
+        accepted = [(first, whole), (first, dict(whole, data="\ufffd" + tail(15999))),
+                    (first, dict(whole, data="\ufffd" * 2 + tail(15998))),
+                    (first, dict(whole, data="\ufffd" * 3 + tail(15997))), (first, dict(whole, data="─" + tail(15997))),
+                    (first, dict(whole, data="\ufffd" + tail(15997))),
                     (small, dict(id=7, data=ready, total=small["total"], eof=True))]
         for number, (reply, blob) in enumerate(refused + accepted):
             requests = []

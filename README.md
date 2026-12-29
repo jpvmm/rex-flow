@@ -202,7 +202,9 @@ Shapes seen on a real Rex 1.0.1 server, read from one worker's own pane:
 - `process` returns `foreground` and `child` objects with `pid`, `name`, `path` and, for the foreground, `cwd`.
 - `program_status` returns one row without `id` for the agent, with `state`, `app`, `effective_app`, `updated_at` and `owner.pid`.
 
-Shapes that are assumed and not yet seen: a partial `format` reply with `id` and `eof: false`, the `blob_read` reply, and what `blob_read` returns when the byte offset falls inside a character. The tail check allows a difference of up to 3 bytes for that case. If Rex behaves differently, follow-ups to long screens are refused. They are not sent on weaker evidence.
+- `blob_read` from a byte offset inside a character replaces each dangling continuation byte with U+FFFD, which adds two bytes apiece. Starting after the first byte of a three-byte character returned 5670 bytes for an expected 5666. Starting after its second byte returned 5667 for 5665.
+
+The tail check therefore accepts the exact length, or two extra bytes for each of up to three leading U+FFFD characters at a nonzero offset. One byte short is a truncated reply and is refused. The three-character case, inside a four-byte character, follows from the same rule and was not measured. The exact field names of a partial `format` reply (`id`, `eof: false`) are as the launcher already assumed. If Rex behaves differently, follow-ups to long screens are refused. They are not sent on weaker evidence.
 
 Shapes that Rex is not expected to produce are still refused, because a wrong guess types into a terminal: two status rows of the worker's own, an owner that differs from the foreground process, a `child` that is text, a short tail marked as the end, or a `block_id` that is a list. The tests simulate them. Their presence in the tests is not a claim that Rex sends them.
 
