@@ -51,6 +51,8 @@ dofile(os.getenv("HOME") .. "/rex-flow/rex-flow.lua")
 | **Ctrl+Cmd+B** | Shows or reopens Agents beside the focused project terminal |
 | **Ctrl+Shift+Cmd+D** | Opens a fresh [DeepSeek terminal](docs/operations.md#optional-deepseek-provider) in the focused folder |
 
+**Sessions on a remote host:** Rex for Mac runs shortcuts from the Mac's own `init.lua`, so keep the `dofile` line there. Install Rex Flow on the host too, with the same two setup commands. The shortcuts then run Rex Flow and browse folders on the machine that owns the focused session. Update both clones together.
+
 To open Claude, choose **Rex: Talk to Claude** from the command palette. The pickers and palette actions come from [rex-flow.lua](rex-flow.lua).
 
 ## Start a conversation

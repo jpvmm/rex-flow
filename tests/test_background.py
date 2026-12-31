@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 from pathlib import Path
@@ -123,7 +124,7 @@ class BackgroundTests(unittest.TestCase):
 
     def test_folder_picker_with_empty_hidden_and_literal_names(self):
         lua = (Path(__file__).resolve().parents[1] / "rex-flow.lua").read_text()
-        script = re.search(r'"/bin/sh", "-c", \[\[(.*?)\]\],\s*"rex-folders"', lua, re.S).group(1)
+        script = re.search(r'"/bin/sh", "-c", \[\[((?:(?!\]\]).)*)\]\],\s*"rex-folders"', lua, re.S).group(1)
 
         def names(mode):
             output = subprocess.check_output(["/bin/sh", "-c", script, "rex-folders",
@@ -139,6 +140,37 @@ class BackgroundTests(unittest.TestCase):
         (self.home / "file").touch()
         self.assertCountEqual(names("hide"), visible + ["link"])
         self.assertCountEqual(names("show"), visible + hidden + ["link"])
+
+    def test_remote_exec_frame_preserves_exact_output(self):
+        lua = (Path(__file__).resolve().parents[1] / "rex-flow.lua").read_text()
+        script = re.search(r'"/bin/sh", "-c", \[\[((?:(?!\]\]).)*)\]\], "rex-flow-exec"', lua, re.S).group(1)
+        script = script.replace("exec sleep 30", "")
+        program = r"printf 'a b\0c\n|>FR\377'; echo 'it failed' >&2; exit 3"
+        output = subprocess.check_output(["/bin/sh", "-c", script, "rex-flow-exec",
+                                          "/bin/sh", "-c", program], timeout=5)
+        # The terminal may wrap lines, so the reader ignores whitespace.
+        frame = re.sub(rb"\s", b"", output)
+        code, out, err = re.fullmatch(rb"RF<(\d+)\|([\w+/=]*)\|([\w+/=]*)>FR", frame).groups()
+        self.assertEqual(code, b"3")
+        self.assertEqual(base64.b64decode(out), b"a b\0c\n|>FR\xff")
+        self.assertEqual(base64.b64decode(err), b"it failed\n")
+
+    def test_shortcuts_run_programs_on_the_session_host(self):
+        lua = (Path(__file__).resolve().parents[1] / "rex-flow.lua").read_text()
+        body = lua[lua.index("local function flow_exec"):]
+        self.assertNotIn("rex.exec", body)
+        self.assertNotIn("os.getenv", body)
+        for helper in ("host_exec", "flow_exec", "flow_terminal", "coordinator_terminal"):
+            for argument in re.findall(rf"\b{helper}\((\w*)", lua):
+                self.assertEqual(argument, "ctx", helper)
+
+    def test_rex_path_finds_user_install_outside_path(self):
+        cli = self.home / ".local/bin/rex"
+        cli.parent.mkdir(parents=True)
+        cli.touch(mode=0o755)
+        with patch.object(flow.shutil, "which", return_value=None), \
+                patch.object(flow.Path, "home", return_value=self.home):
+            self.assertEqual(flow.rex_path(), str(cli))
 
     def test_reconcile_by_unique_label_never_relaunches(self):
         self.run_info.pop("block")

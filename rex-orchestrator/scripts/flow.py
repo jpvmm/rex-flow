@@ -97,6 +97,10 @@ def rex_path():
     cli = shutil.which("rex")
     if cli:
         return cli
+    # A Rex server started by systemd may not have the per-user install on PATH.
+    user_cli = Path.home() / ".local/bin/rex"
+    if os.access(user_cli, os.X_OK):
+        return str(user_cli)
     versions = Path.home() / "Library/Application Support/com.superlogical.rex/RexServer/Versions"
     builds = sorted((p.name for p in versions.glob("[0-9]*") if p.name.isdigit()), key=int, reverse=True)
     for build in ["Current", *builds]:
