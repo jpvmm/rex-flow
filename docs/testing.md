@@ -108,6 +108,10 @@ python3 -B -m unittest discover -s tests -v \
 | Worker selection and receipt | Unsafe input is refused. Identical delivered feedback is skipped. Unconfirmed delivery keeps the reservation. |
 | Project continuity | The startup brief asks for project context. Two concurrent first checkpoints survive. Separate repositories do not share notes. |
 
+## DeepSeek without credentials
+
+Run `python3 -B -m unittest discover -s tests -k deepseek -v`. These tests launch a temporary `dsh` executable through the Rex shell command. They check literal arguments, directory grants, failure status, notes on resume, context reuse, transfers, independent review and council reports. They use simulated Rex transport and make no model requests.
+
 ## Full suite
 
 ```sh

@@ -150,6 +150,8 @@ The coordinator switches providers on the same Rex Flow task. The next agent get
 
 If a previous terminal is open, the request stays pending until that terminal closes and the coordinator retries. Ask “Continue the handoff” after saving progress and exiting the old agent. You can also cancel a pending transfer. The coordinator never closes live tabs automatically.
 
+Without `--to`, Codex hands off to Claude, and Claude or DeepSeek hands off to Codex. Choose `--to deepseek` for a [headless worker](operations.md#optional-deepseek-provider).
+
 For example, `rex-flow handoff login --to codex --note 'Verify mobile redirects'` requests a transfer. `rex-flow handoff login --cancel` withdraws a pending transfer. That is separate from releasing an [unconfirmed follow-up](reviews.md#unconfirmed-delivery).
 
 ## Ask a council

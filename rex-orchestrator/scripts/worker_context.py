@@ -13,7 +13,7 @@ def last_worker(task):
 
 def conversation(worker, task_id):
     """Resolve only a managed launch. Never use a provider's most recent session."""
-    if not worker:
+    if not worker or worker["agent"] not in ("codex", "claude"):
         return None
     try:
         known = worker.get("session_id")
@@ -66,7 +66,7 @@ def launch_options(agent, cwd, decision, parent_id):
         if decision == "fork":
             options.extend(["--resume", parent_id, "--fork-session"])
         return options, session
-    if decision in ("fork", "resume"):
+    if agent == "codex" and decision in ("fork", "resume"):
         return [decision, "--cd", str(cwd), parent_id], parent_id if decision == "resume" else None
     return [], None
 

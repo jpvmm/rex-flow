@@ -50,7 +50,7 @@ records = checks.status_records
 
 
 def reported_by(records, provider):
-    aliases = {"claude", "claude-code"} if provider == "claude" else {provider}
+    aliases = {"claude": ("claude", "claude-code"), "deepseek": ("deepseek", "dsh")}.get(provider, (provider,))
     return [r for r in (records or []) if (r.get("effective_app") or r.get("app")) in aliases]
 
 
@@ -170,6 +170,8 @@ def managed(project, session, rex, errors):
             if code is not None:
                 stamp = Path(run["exit_file"]).stat().st_mtime if run.get("exit_file") else started
                 state = "error" if code else "closed"
+            elif pane and run["agent"] == "deepseek":
+                state = "working"
             elif pane:
                 data = json.loads(rex("block", "call", "-b", block, "program_status"))
                 state, when = activity(records(data), run["agent"])

@@ -112,7 +112,9 @@ class FlowTest(unittest.TestCase):
         self.commands[key] = command
         self.assertIn("--shell=none", args)
         self.assertEqual(command[:2], (flow.runtime.shell_path(), "-ic"))
-        if command[2] == flow.CODEX_TAB:
+        if command[2] == flow.runtime.BACKGROUND:
+            command = command[6:]
+        elif command[2] == flow.CODEX_TAB:
             command = command[5:]
         else:
             self.assertEqual(command[2:4], ('exec "$@"', "rex-flow"))
@@ -128,6 +130,169 @@ class FlowTest(unittest.TestCase):
 
     def decide(self, *words):
         return json.loads(self.cli("decide", "--json", *words))
+
+    def stub_dsh(self):
+        stub = self.base / "dsh"
+        with os.fdopen(os.open(stub, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o700), "w") as script:
+            script.write(f"#!{sys.executable}\n" + """
+import json, os, sys
+print(json.dumps([os.getcwd(), *sys.argv[1:]]))
+sys.exit(int(os.environ['STUB_EXIT']))
+""")
+        self.stack.enter_context(patch.object(flow.shutil, "which",
+                                             side_effect=lambda exe: str(stub) if exe == "dsh" else "/bin/" + exe))
+
+    def run_dsh(self, run, code=0):
+        block = run["block"]
+        command = self.commands[block]
+        self.assertEqual(self.tabs[block][0], str(self.base / "dsh"))
+        result = subprocess.run(command, cwd=self.folders[block], capture_output=True, text=True, timeout=5,
+                                stdin=subprocess.DEVNULL, env=dict(HOME=str(self.base), ZDOTDIR=str(self.base),
+                                                                   PATH="/bin:/usr/bin", STUB_EXIT=str(code)))
+        self.assertEqual(result.returncode, code, result.stderr)
+        self.assertEqual(flow.runtime.exit_status(run), code)
+        self.tabs.pop(block)
+        cwd, *args = json.loads(result.stdout)
+        self.assertEqual(cwd, run["cwd"])
+        return args
+
+    def test_deepseek_monitor_without_program_status(self):
+        self.stub_dsh()
+        self.cli("spawn", "hidden", "deepseek", "Check")
+        self.cli("spawn", "visible", "deepseek", "Check", "--tab")
+        project = flow.Project()
+        for task in project.tasks.values():
+            task["attempts"][0]["started"] -= 60
+        project.save()
+
+        def states():
+            return {row["task"]: row["state"] for row in json.loads(self.cli("monitor", "--json"))["agents"]}
+
+        self.assertEqual(states(), {"hidden": "working", "visible": "working"})
+        self.run_dsh(project.task("hidden")["attempts"][0])
+        self.run_dsh(project.task("visible")["attempts"][0], 7)
+        self.assertEqual(states(), {"hidden": "closed", "visible": "error"})
+
+    def test_deepseek_prewritten_exit_cannot_mask_failure(self):
+        self.stub_dsh()
+        for name, mode in (("hidden", "--background"), ("visible", "--tab")):
+            with self.subTest(mode=mode):
+                self.cli("spawn", name, "deepseek", "Check", mode)
+                run = flow.Project().task(name)["attempts"][0]
+                receipt = Path(run["exit_file"])
+                receipt.write_text("0\n")
+                self.assertFalse(flow.runtime.report_ready(run))
+                self.run_dsh(run, 7)
+                self.assertFalse(receipt.is_relative_to(Path(run["output"]).parent))
+                self.assertFalse(flow.runtime.report_ready(run))
+                with self.assertRaisesRegex(flow.Error, "successful exit"):
+                    self.cli("review", name)
+
+    def test_deepseek_worker_resume_and_context_isolation(self):
+        self.stub_dsh()
+        goal = "Fix the 'quote' $(touch wrong)\n--session-id unrelated"
+        self.assertEqual(self.decide("--agent", "deepseek")["agent"], "deepseek")
+        self.cli("spawn", "fix", "deepseek", goal)
+        task = flow.Project().task("fix")
+        first = task["attempts"][0]
+        notes = Path(first["output"]).parent
+        self.index_codex("fix")
+        with self.assertRaisesRegex(flow.Error, "headless"):
+            self.cli("followup", "fix", "--note", "Continue")
+        self.assertFalse(self.typed)
+        row = json.loads(self.cli("monitor", "--json"))["agents"][0]
+        self.assertEqual((row["provider"], row["state"]), ("deepseek", "working"))
+        args = self.run_dsh(first, 7)
+        self.assertEqual(args[:-1], ["headless", "--permission-mode", "workspace-write", "--approval-policy",
+                                     "never", "--add-dir", str(notes), "--add-dir", str(self.repo / ".git")])
+        self.assertIn(goal, args[-1])
+        self.assertFalse((Path(first["cwd"]) / "wrong").exists())
+        status = json.loads(self.cli("status", "--offline", "--json"))["tasks"][0]
+        self.assertEqual((status["provider"], status["exit_code"], status["requested_permissions"]),
+                         ("deepseek", 7, "default"))
+        sha = self.commit(Path(first["cwd"]), "fixed", "yes")
+        Path(first["output"]).write_text(f"READY {sha}\nEvidence.")
+        with self.assertRaisesRegex(flow.Error, "successful exit"):
+            self.cli("review", "fix")
+        self.cli("resume", "fix", "--note", "Check again")
+        second = flow.Project().task("fix")["attempts"][-1]
+        self.assertEqual(second["decision"]["mode"], "handoff")
+        self.assertEqual(second["cwd"], first["cwd"])
+        self.assertNotIn("session_id", second)
+        resumed = self.run_dsh(second)
+        self.assertEqual(json.loads(self.cli("status", "--offline", "--json"))["tasks"][0]["exit_code"], 0)
+        self.assertEqual(resumed[:-1], args[:-1])
+        self.assertIn("Check again", resumed[-1])
+        self.assertIn("Evidence.", (notes / "previous-2.md").read_text())
+        Path(second["output"]).write_text(f"READY {sha}\nVerified.")
+        self.assertEqual(self.agent_row("fix")["context"], "handoff")
+        self.cli("spawn", "related", "deepseek", "Check more", "--reuse-from", "fix")
+        related = flow.Project().task("related")["attempts"][0]
+        self.assertIn("Verified.", Path(related["output"]).with_name("continuity.md").read_text())
+        self.assertNotIn("--session-id", self.run_dsh(related))
+        with self.assertRaisesRegex(flow.Error, "different provider"):
+            self.cli("review", "fix", "--agent", "deepseek")
+        self.cli("review", "fix")
+        self.assertEqual(flow.Project().task("fix")["review"]["agent"], "codex")
+
+    def test_deepseek_review_and_transfer(self):
+        self.stub_dsh()
+        self.cli("spawn", "api", "claude", "Add endpoint")
+        worker = flow.Project().task("api")["attempts"][0]
+        self.tabs.clear()
+        sha = self.commit(Path(worker["cwd"]), "api", "v1")
+        Path(worker["output"]).write_text(f"READY {sha}\nChecked.")
+        self.cli("review", "api", "--agent", "deepseek", "--tab")
+        review = flow.Project().task("api")["attempts"][-1]
+        report = Path(review["output"])
+        report.write_text(f"APPROVED {sha}\nLooks good.")
+        self.assertFalse(self.agent_row("api")["available"])
+        self.assertIn("pending", self.cli("review", "api", "--agent", "deepseek"))
+        args = self.run_dsh(review)
+        self.assertEqual(args[:-1], ["headless", "--permission-mode", "workspace-write",
+                                     "--approval-policy", "never", "--add-dir", str(report.parent)])
+        self.assertIn(str(report), args[-1])
+        self.assertTrue(self.agent_row("api")["reviewed"])
+        self.assertIn("already covers", self.cli("review", "api", "--agent", "deepseek"))
+        with patch.object(flow, "permission_mode", return_value="bypass"):
+            self.cli("handoff", "api", "--to", "deepseek")
+        transfer = flow.Project().task("api")["attempts"][-1]
+        self.assertEqual(transfer["requested_permissions"], "bypass")
+        self.assertEqual(transfer["cwd"], worker["cwd"])
+        args = self.run_dsh(transfer)
+        self.assertEqual(args[:-1], ["headless", "--permission-mode", "danger-full-access",
+                                     "--approval-policy", "never"])
+        archive = Path(transfer["handoff"])
+        copy = Path(transfer["output"]).with_name(archive.name)
+        self.assertIn(str(copy), args[-1])
+        self.assertEqual(copy.read_bytes(), archive.read_bytes())
+        self.cli("handoff", "api")
+        self.assertEqual(flow.Project().task("api")["agent"], "codex")
+
+    def test_deepseek_council(self):
+        self.stub_dsh()
+        self.cli("council", "start", "design", "Which option?", "--agent", "deepseek")
+        record = flow.Project().councils["design"]
+        self.assertEqual(len(self.tabs), 4)
+        for role, runs in record["members"].items():
+            run = runs[-1]
+            report = Path(run["output"])
+            report.write_text(f"COMPLETE {record['base']}\nConsider {role}.")
+            self.assertFalse(flow.council.report(record, role))
+            args = self.run_dsh(run)
+            self.assertEqual(args[5:-1], ["--add-dir", str(report.parent)])
+        self.assertIn("Consider architect.", self.cli("council", "collect", "design"))
+
+    def test_deepseek_unavailable_and_interactive_guards(self):
+        for command in (("chat", "deepseek"), ("auto", "Goal", "--agent", "deepseek")):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                flow.parser().parse_args(command)
+        with patch.object(flow.shutil, "which", return_value=None), contextlib.redirect_stderr(io.StringIO()) as err:
+            with self.assertRaisesRegex(flow.Error, "still queued"):
+                self.cli("spawn", "later", "deepseek", "Wait")
+        self.assertIn("dsh is missing", err.getvalue())
+        self.assertEqual(flow.Project().task("later")["state"], "queued")
+        self.assertFalse(self.tabs)
 
     def test_default_background_queued_capacity_and_explicit_tab(self):
         with patch.dict(os.environ, {"REX_FLOW_MAX_ACTIVE":"1"}):

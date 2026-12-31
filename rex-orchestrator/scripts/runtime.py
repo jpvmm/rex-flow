@@ -24,7 +24,14 @@ else
     code=0
     "$@" || code=$?
 fi
-(set -C; umask 077; printf '%d\n' "$code" > "$status_file") || :
+if [[ ${status_file##*/} == .dsh-result-* ]]; then
+    (umask 077
+     tmp=$(mktemp "$status_file.XXXXXXXX") &&
+     printf 'exit %d\n' "$code" > "$tmp" &&
+     mv -f "$tmp" "$status_file") || :
+else
+    (set -C; umask 077; printf '%d\n' "$code" > "$status_file") || :
+fi
 exit "$code"
 '''
 
@@ -102,8 +109,12 @@ def prepare(run, session, name, role, mode, notes):
     token = uuid4().hex
     run.update(launch_id=token, rex_session=session, launch_mode=mode)
     if mode == "background":
-        run.update(label=f"RF {name} {role} {token} · close stops agent",
-                   exit_file=str(notes / (".rex-exit-" + token)))
+        run["label"] = f"RF {name} {role} {token} · close stops agent"
+    if run["agent"] == "deepseek":
+        # The headless process has write access to notes and the checkout.
+        run["exit_file"] = str(notes.parent / (".dsh-result-" + token))
+    elif mode == "background":
+        run["exit_file"] = str(notes / (".rex-exit-" + token))
 
 
 def create(rex, run, argv):
@@ -158,7 +169,16 @@ def exit_status(run):
     if not path.exists():
         return None
     value = path.read_text().strip()
+    if path.name.startswith(".dsh-result-"):
+        if not value.startswith("exit "):
+            return None
+        value = value[5:]
     return int(value) if value.isdecimal() and len(value) <= 3 else None
+
+
+def report_ready(run):
+    """Interactive agents can finish a report while their conversation stays open."""
+    return run.get("agent") != "deepseek" or exit_status(run) == 0
 
 
 def limit():

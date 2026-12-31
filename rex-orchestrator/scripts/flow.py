@@ -32,6 +32,7 @@ from project_memory import ProjectMemory, SECTIONS, checkpoint_text, local_file
 
 SKILL = Path(__file__).resolve().parents[1]
 HOSTS = {"codex": ".agents", "claude": ".claude"}
+PROVIDERS = {"codex": "codex", "claude": "claude", "deepseek": "dsh"}
 BYPASS_FLAGS = {
     "codex": "--dangerously-bypass-approvals-and-sandbox",
     "claude": "--dangerously-skip-permissions",
@@ -214,6 +215,8 @@ def refresh(since):
 
 
 def pstack(agent, cwd):
+    if agent not in HOSTS:
+        return None
     for path in (cwd / HOSTS[agent] / "skills", skill_dir(agent)):
         if (path / "poteto-mode/SKILL.md").is_file():
             return "$poteto-mode" if agent == "codex" else "/poteto-mode"
@@ -269,6 +272,7 @@ def doctor():
         print(f"{agent:<8} {shutil.which(agent) or 'missing'}")
         print("         orchestrator:", "linked" if (skill_dir(agent) / SKILL.name / "SKILL.md").is_file() else "unlinked")
         print("         pstack:", pstack(agent, Path.cwd()) or "missing (built-in verification fallback)")
+    print("deepseek", shutil.which(PROVIDERS["deepseek"]) or "missing (optional dsh headless)")
     print("Rex:    ", rex_path())
     for label, check in (("Session", session_id), ("Project", lambda: git(".", "rev-parse", "--show-toplevel"))):
         try:
@@ -288,14 +292,29 @@ def permission_mode():
     return mode
 
 
-def agent_command(agent, brief, notes=None, options=()):
-    cli = shutil.which(agent)
+def executable(agent):
+    name = PROVIDERS[agent]
+    cli = shutil.which(name)
     if not cli:
-        raise Error(f"{agent} is missing from PATH.")
+        raise Error(f"{name} is missing from PATH.")
+    return cli
+
+
+def agent_command(agent, brief, notes=None, options=(), worker_dir=None):
+    cli = executable(agent)
+    mode = permission_mode()
+    if agent == "deepseek":
+        preset = "danger-full-access" if mode == "bypass" else "workspace-write"
+        argv = [cli, "headless", "--permission-mode", preset, "--approval-policy", "never"]
+        if mode == "default" and notes:
+            argv.extend(["--add-dir", str(notes.resolve())])
+            if worker_dir:
+                common = git(worker_dir, "rev-parse", "--path-format=absolute", "--git-common-dir")
+                argv.extend(["--add-dir", str(Path(common).resolve())])
+        return [*argv, brief], mode
     argv = [cli]
     if agent == "codex":
         argv.extend(options)
-    mode = permission_mode()
     # Claude prompts to trust each added directory, even in bypass mode.
     # Codex can reject additional roots before a new worktree is trusted.
     if mode == "bypass":
@@ -382,10 +401,11 @@ def chat(agent, resume=None):
     os.execv(argv[0], argv)
 
 
-def open_tab(session, cwd, label, agent, brief, notes=None, options=()):
-    argv, mode = agent_command(agent, brief, notes, options)
-    exit_file = ""
-    if agent == "codex":
+def open_tab(session, cwd, label, agent, brief, notes=None, options=(), worker_dir=None, exit_file=""):
+    argv, mode = agent_command(agent, brief, notes, options, worker_dir)
+    if agent == "deepseek":
+        argv = runtime.interactive(exit_file, str(cwd), *argv, script=runtime.BACKGROUND)
+    elif agent == "codex":
         if notes:
             exit_file = str(notes / f".codex-exit-{time.time_ns()}")
         argv = runtime.interactive(exit_file, *argv, script=CODEX_TAB)
@@ -403,7 +423,8 @@ def open_tab(session, cwd, label, agent, brief, notes=None, options=()):
 
 
 def exit_code(run):
-    return runtime.exit_status(run) or None
+    code = runtime.exit_status(run)
+    return code if run.get("agent") == "deepseek" else code or None
 
 
 def validate_id(name):
@@ -424,8 +445,8 @@ def validate(plan, known):
         validate_id(name)
         if name in known or name in new:
             raise Error(f"Duplicate task: {name}. Use run for queued tasks or resume for existing ones.")
-        if agent not in tuple(HOSTS) or not isinstance(goal, str) or not goal.strip() or "\0" in goal or len(goal) > 12000:
-            raise Error(f"{name} requires an agent (codex or claude) and a goal of 1–12000 characters.")
+        if agent not in tuple(PROVIDERS) or not isinstance(goal, str) or not goal.strip() or "\0" in goal or len(goal) > 12000:
+            raise Error(f"{name} requires an agent (codex, claude or deepseek) and a goal of 1–12000 characters.")
         if not isinstance(after, list) or not all(isinstance(dep, str) for dep in after):
             raise Error(f"{name}.after must be an array of task IDs.")
         if "files" in row:
@@ -703,8 +724,9 @@ class Project:
         target = runtime.target(rex, session)
         mode = self.launch_mode or mode or "background"
         runtime.prepare(run, target, name, role, mode, notes)
+        worker_dir = run["cwd"] if role == "worker" else None
         if mode == "background":
-            argv, run["requested_permissions"] = agent_command(run["agent"], brief, notes, options)
+            argv, run["requested_permissions"] = agent_command(run["agent"], brief, notes, options, worker_dir)
             self.save()
             try:
                 runtime.create(rex, run, argv)
@@ -715,7 +737,7 @@ class Project:
         else:
             self.save()
             run.update(open_tab(session, Path(run["cwd"]), f"{name} · {role} · {run['agent']}",
-                                run["agent"], brief, notes, options))
+                                run["agent"], brief, notes, options, worker_dir, run.get("exit_file", "")))
 
     def add(self, plan, dry_run=False):
         self.check_target()
@@ -756,7 +778,10 @@ class Project:
     def review_record(self, task):
         """The review record with the reviewer attempt it describes, or a refusal if they disagree."""
         try:
-            return checks.review(task, HOSTS)
+            review, run = checks.review(task, PROVIDERS)
+            if not runtime.report_ready(run):
+                raise ValueError("DeepSeek review has no successful exit")
+            return review, run
         except ValueError as exc:
             raise Error(f"Missing, negative or stale review: {exc}. Run review {task['id']} "
                         "for a new review.") from None
@@ -925,8 +950,7 @@ class Project:
             # Only skip failures before creating a worktree or requesting a tab.
             try:
                 choice = worker_context.select(task, inventory)
-                if not shutil.which(task["agent"]):
-                    raise Error(f"{task['agent']} is missing from PATH.")
+                executable(task["agent"])
                 for dep in task["after"]:
                     git(self.root, "merge-base", "--is-ancestor", self.task(dep)["merged"], base)
                 source = sources.get(choice["source"])
@@ -963,6 +987,9 @@ class Project:
         return self.home / task["id"] / "notes"
 
     def checked_head(self, task):
+        worker = worker_context.last_worker(task)
+        if worker and not runtime.report_ready(worker):
+            raise Error("DeepSeek worker has no successful exit. Check status before review.")
         work = self.work(task)
         if git(work, "symbolic-ref", "--short", "HEAD") != task["branch"]:
             raise Error("Task checkout changed branches.")
@@ -1137,7 +1164,7 @@ class Project:
         pending = t.get("pending_handoff", {})
         if pending and not handing_off:
             raise Error("Finish the pending handoff or cancel it with handoff ID --cancel first.")
-        other = "codex" if t["agent"] == "claude" else "claude"
+        other = "claude" if t["agent"] == "codex" else "codex"
         if handing_off and args.cancel:
             t.pop("pending_handoff", None)
             self.save()
@@ -1153,7 +1180,9 @@ class Project:
             if previous.get("handoff"):
                 transfer = Path(previous["handoff"])
         if reviewing:
-            agent = other
+            agent = args.agent or other
+            if agent == t["agent"]:
+                raise Error("Review requires a different provider from the worker.")
         elif transfer:
             agent = args.agent or t["agent"]
             if agent != t["agent"]:
@@ -1165,13 +1194,12 @@ class Project:
         else:
             agent = args.agent or t["agent"]
         note = "" if reviewing else args.note or pending.get("note", "")
-        if not shutil.which(agent):
-            raise Error(f"{agent} is missing from PATH.")
         sha, evidence = self.checked_head(t) if reviewing else (None, None)
         session = session_id()
         live = live_blocks()
-        if reviewing and self.review_exists(t, sha, evidence, live, args.new):
+        if reviewing and self.review_exists(t, sha, evidence, live, args.new, args.agent):
             return
+        executable(agent)
         # One status reading per terminal decides both capacity and whether earlier reviewers are quiet.
         readings = {}
         slots = self.free_slots(live, readings)
@@ -1201,16 +1229,18 @@ class Project:
             decision, parent_id = self.retry_context(t, agent, handing_off or args.fresh)
             self.launch(t, session, agent, note=note, transfer=transfer, decision=decision, parent_id=parent_id)
 
-    def review_exists(self, t, sha, evidence, live, new):
+    def review_exists(self, t, sha, evidence, live, new, requested):
         """Answer a repeated request with the intact review that already covers this commit and handoff."""
         try:
-            r, latest = self.review_record(t)
-        except Error:
+            r, latest = checks.review(t, PROVIDERS)
+        except ValueError:
             return False
-        if (new or t["state"] != "reviewing" or r["sha"] != sha
+        if (new or (requested and requested != r["agent"]) or t["state"] != "reviewing" or r["sha"] != sha
                 or r.get("handoff_sha256") != hashlib.sha256(evidence).hexdigest()):
             return False
         result = verdict(r["file"], sha)
+        if not runtime.report_ready(latest):
+            result = None
         try:
             # Merge would reject these. Reporting the review as usable would leave no way forward.
             damaged = read_bytes(Path(r["file"]).parent / "handoff.md") != evidence or (
@@ -1233,7 +1263,7 @@ class Project:
         sha = run.get("review_sha")
         if not sha:
             with contextlib.suppress(ValueError):
-                r, latest = checks.review(t, HOSTS)
+                r, latest = checks.review(t, PROVIDERS)
                 sha = r["sha"] if latest is run else None
         if type(sha) is not str or not checks.COMMIT.fullmatch(sha):
             return "it does not record which commit it reviewed, so its verdict cannot be checked"
@@ -1366,6 +1396,8 @@ class Project:
         name, worker = t["id"], worker_context.last_worker(t)
         if not worker:
             raise Error("This task has no worker attempt. Use run for queued tasks.")
+        if worker["agent"] not in HOSTS and not args.cancel:
+            raise Error(f"DeepSeek is headless. Wait for exit and use resume {name} --note instead.")
         history = checks.followups(worker)
         last = history[-1] if history else {}
         # A resume can leave the reservation on an earlier worker attempt.
@@ -1562,8 +1594,7 @@ class Project:
             if runs and runs[-1].get("block") in live:
                 continue
             agent = record["agent"] or council.ROLES[role][0]
-            if not shutil.which(agent):
-                raise Error(f"{agent} is missing from PATH. A council can use a single provider with --agent.")
+            executable(agent)
             to_start[role] = agent
         if not to_start:
             print("All council members have reported or still have open terminals.")
@@ -1672,7 +1703,8 @@ class Project:
                         selected.placement != "closed" or run.get("rex_session") != session or
                         run["block"] in live_blocks()):
                     raise Error("Resume requires a confirmed closed attempt.")
-                args = parser().parse_args(["review", task, "--new"] if role == "reviewer" else ["resume", task])
+                command = ["review", task, "--new", "--agent", run["agent"]] if role == "reviewer" else ["resume", task]
+                args = parser().parse_args(command)
                 import io
                 with contextlib.redirect_stdout(io.StringIO()):
                     self.retry(args)
@@ -1717,7 +1749,7 @@ def parser():
     install.add_argument("--with-pstack", action="store_true", help="Also install the independent pstack port globally")
     sub.add_parser("doctor", help="Check the current terminal, providers and skills")
     sub.add_parser("shell", help="Print the Bash or Zsh executable used for new Rex Flow terminals")
-    delegation.arguments(sub.add_parser("decide", help="Choose a strategy without launching agents"), HOSTS)
+    delegation.arguments(sub.add_parser("decide", help="Choose a strategy without launching agents"), PROVIDERS)
     sub.add_parser("refresh", help="Read the installed coordinator and shortcut instructions").add_argument(
         "--since", metavar="REVISION", help="Skip unchanged instructions already loaded in this conversation")
     chat_parser = sub.add_parser("chat", help="Start a coordinator in this pane")
@@ -1755,7 +1787,7 @@ def parser():
     start = discuss.add_parser("start", help="Start four independent advisers")
     start.add_argument("id")
     start.add_argument("topic")
-    start.add_argument("--agent", choices=HOSTS, help="Use one provider for all four roles")
+    start.add_argument("--agent", choices=PROVIDERS, help="Use one provider for all four roles")
     again = discuss.add_parser("continue", help="Retry missing reports after the relevant terminals close")
     again.add_argument("id")
     again.add_argument("--checked", action="store_true", help="Verified no unrecorded council terminal is active")
@@ -1766,7 +1798,7 @@ def parser():
     auto.add_argument("--agent", choices=HOSTS, default="codex")
     single = sub.add_parser("spawn", help="Start one task on an isolated branch")
     single.add_argument("id")
-    single.add_argument("agent", choices=HOSTS)
+    single.add_argument("agent", choices=PROVIDERS)
     single.add_argument("goal")
     single.add_argument("--files", nargs="+", metavar="PATH", help="Declare the worker's write paths")
     multi = sub.add_parser("parallel", help="Queue a JSON plan and start independent tasks")
@@ -1788,19 +1820,20 @@ def parser():
         cmd.add_argument("--json", action="store_true")
         cmd.add_argument("--offline", action="store_true")
     for action, purpose in (("show", "Read the task and its handoffs"), ("resume", "Continue an existing task"),
-                            ("handoff", "Transfer an existing task to the other provider"),
-                            ("review", "Review the committed task with the other provider"),
+                            ("handoff", "Transfer an existing task to another provider"),
+                            ("review", "Review the committed task with another provider"),
                             ("merge", "Integrate a reviewed commit locally on the original branch")):
         cmd = sub.add_parser(action, help=purpose)
         cmd.add_argument("id")
         if action in ("resume", "review", "handoff"):
             cmd.add_argument("--checked", action="store_true", help="Confirmed no unrecorded terminal after an uncertain launch")
         if action in ("resume", "handoff"):
-            cmd.add_argument("--agent" if action == "resume" else "--to", dest="agent", choices=HOSTS)
+            cmd.add_argument("--agent" if action == "resume" else "--to", dest="agent", choices=PROVIDERS)
             cmd.add_argument("--note", default="")
         if action == "resume":
             cmd.add_argument("--fresh", action="store_true", help="Use the existing checkout and notes only")
         if action == "review":
+            cmd.add_argument("--agent", choices=PROVIDERS, help="Choose a different provider from the worker")
             cmd.add_argument("--new", action="store_true",
                              help="Start another review even if one covers this commit and handoff")
         if action == "handoff":
@@ -1932,7 +1965,7 @@ def board(project):
     while True:
         print()
         project.status()
-        print('\n  auto "goal"                  spawn id claude|codex "goal"')
+        print('\n  auto "goal"                  spawn id claude|codex|deepseek "goal"')
         print("  parallel FILE                run                  show ID")
         print("  review ID                    resume ID            merge ID")
         print("  memory show                  council --help       handoff ID")

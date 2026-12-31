@@ -123,11 +123,32 @@ Rex Flow defaults to four active managed attempts per project. Set `REX_FLOW_MAX
 
 For `spawn`, `parallel`, `run`, `resume`, `review`, `handoff` and `council start` or `continue`, use `--background` to request a detached terminal or `--tab` for a visible tab. Queued work retains its placement. A follow-up targets an existing worker.
 
+## Optional DeepSeek provider
+
+Use the official `@deepseek-ai/dsh` executable on PATH. Check `dsh headless --help` for `--permission-mode`, `--approval-policy` and `--add-dir`. Configure credentials for the headless profile in the launch environment, for example through `DEEPSEEK_API_KEY`. Keep secrets out of goals, notes and plans. The shipped headless profile ignores GUI sign-ins. `rex-flow doctor` checks executable discovery only. Setup leaves DeepSeek optional.
+
+Choose DeepSeek explicitly. These examples are separate requests.
+
+```sh
+rex-flow spawn login deepseek 'Fix the redirect and test it'
+rex-flow review api --agent deepseek
+rex-flow handoff parser --to deepseek
+rex-flow council start storage 'Which storage model fits?' --agent deepseek
+```
+
+Use `"agent": "deepseek"` in a parallel plan or `decide --agent deepseek` for delegation advice. Claude and Codex remain the interactive hosts for `chat` and `auto`. Each DeepSeek attempt runs `dsh headless` once in its checkout, even in a visible tab. Check `status --offline --json` and `show ID` for exit errors and reports. For DeepSeek tasks, `exit_code` is null until a result is recorded. A zero exit code and the required report are both necessary. A tool denial can still end in exit zero.
+
+The monitor shows a live DeepSeek block as `working` until the launcher records an exit, even without a program status row. This indicates an open attempt and cannot distinguish progress from a stall. A recorded nonzero exit shows `error`. New attempts store the exit record beside the checkout and notes, outside both default write grants. A missing record cannot authorize review or approval.
+
+After the terminal closes, use `rex-flow resume login --note 'Address the review findings'`. DeepSeek starts a fresh session using the checkout and notes. It has no interactive `followup`. Related tasks can reuse a verified DeepSeek handoff. Rex Flow never looks up a DeepSeek conversation or forks one.
+
 ## Agent permissions
 
-By default, Rex Flow uses each provider's configured permissions. Coordinators, workers, reviewers, council members and handoffs all read the local file `~/.config/rex/flow-permissions` at launch. Setup leaves this file alone. Use `rex-flow doctor` to check the current mode.
+By default, Rex Flow uses the configured permissions of Claude and Codex. Coordinators, workers, reviewers, council members and handoffs all read the local file `~/.config/rex/flow-permissions` at launch. Setup leaves this file alone. Use `rex-flow doctor` to check the current mode.
 
 The optional value `bypass` passes `--dangerously-skip-permissions` to Claude Code and `--dangerously-bypass-approvals-and-sandbox` to Codex. This allows agents to run commands without the usual approval prompts and disables the Codex sandbox. Use only in an independently isolated environment. Set the file to `default` or remove it to restore provider settings for future launches. Running tabs keep their existing permissions.
+
+For DeepSeek, `default` selects `workspace-write`. Each run adds its own notes directory. Implementation workers also receive the repository's physical Git common directory so they can commit from linked worktrees. This grants access to shared refs, hooks and configuration. Use trusted tasks and inspect metadata changes before running host Git commands. Reviewers and council members receive no extra Git grant. The `bypass` setting selects `danger-full-access`, which disables sandboxing in the shipped profile. Both modes pass `--approval-policy never` to deny operations that require a human decision. Rex Flow never retries with broader permissions.
 
 If an agent still asks for approval, check the affected conversation. In Codex, use `/permissions` to see or change the current preset. Rex Flow's `status --offline --json` reports `configured_permissions` for future launches and `requested_permissions` for recorded attempts. Older attempts may lack this field. Provider and host policies determine the effective permissions.
 
