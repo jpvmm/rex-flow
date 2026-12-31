@@ -47,7 +47,9 @@ class InstallationTest(unittest.TestCase):
 
     def run_command(self, *args):
         # Apple's Python caches bytecode under HOME, which would hide what setup itself adds.
-        env = {"HOME": str(self.home), "PATH": str(self.bin), "PYTHONDONTWRITEBYTECODE": "1"}
+        # A TMPDIR inside a checkout would make refresh report that project's memory.
+        env = {"HOME": str(self.home), "PATH": str(self.bin), "PYTHONDONTWRITEBYTECODE": "1",
+               "GIT_CEILING_DIRECTORIES": str(self.base)}
         return subprocess.run([str(arg) for arg in args], cwd=self.elsewhere, encoding="utf-8", env=env,
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
 
