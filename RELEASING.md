@@ -1,8 +1,6 @@
 # Releasing Rex Flow
 
-Releases are Git tags on `main`. The version lives only in the tag name, so there is no version file to edit. Pushing a tag runs [CI](.github/workflows/ci.yml). When the tests pass, CI creates a **draft** GitHub release with generated notes. A maintainer reviews and publishes it by hand.
-
-CI never creates, moves or deletes tags, and it never publishes a release.
+Run checks locally and publish releases manually with Git and the GitHub CLI. The annotated tag on `main` is the source of truth for the version. Pushing a commit or tag does not start a workflow.
 
 ## Choose the version
 
@@ -24,25 +22,39 @@ Compare all changes against the last published non-prerelease version. Choose th
 
 The Git tag adds a `v` prefix to the version. Rex Flow accepts `vMAJOR.MINOR.PATCH` and release candidates of the form `vMAJOR.MINOR.PATCH-rc.N`. Start `N` at 1 and increment it for each candidate. Omit leading zeros. For example, `v0.2.0-rc.1` precedes `v0.2.0`.
 
-CI checks the tag format and ancestry. Maintainers choose the version bump. The release workflow marks candidates as pre-releases and rejects other `v*` formats, including build metadata and other prerelease labels.
+The [local draft script](scripts/draft-release.sh) checks the tag format and ancestry. It marks candidates as pre-releases. Maintainers choose the version bump.
 
-## Tag the release
+## Test locally and tag
 
-The tagged commit must already be on `main`, must include `.github/workflows/ci.yml`, and should have a green CI run.
+Use a clean checkout of the commit already pushed to `main`. Stop if a command fails, the checkout has local edits or HEAD differs from origin/main.
 
 ```sh
 git switch main
 git pull --ff-only
-version=0.2.0  # replace with the chosen version
+git status --short
+test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)"
+SHELL=/bin/bash /bin/bash -ec 'python3 -B -m unittest discover -s tests -v'
+SHELL=/bin/zsh /bin/zsh -ec 'python3 -B -m unittest discover -s tests -v'
+/bin/bash scripts/test-draft-release.sh
+```
+
+After the [checks](docs/testing.md#full-suite) pass, choose an unused version and push only its tag.
+
+```sh
+version=0.2.1  # replace with the chosen version
 git tag -a "v$version" -m "Rex Flow v$version"
 git push origin "refs/tags/v$version"
 ```
 
-Use an annotated tag (`-a`) so the tag records who created it and when. Push only the one tag, never `--tags`.
+## Create, review and publish the draft
 
-## Review and publish the draft
+Sign in with `gh auth login` if needed. In the same shell, run the following command to create a draft with generated notes.
 
-Open the draft under **Releases** once the tag run finishes.
+```sh
+GH_REPO=jpvmm/rex-flow TAG="v$version" /bin/bash scripts/draft-release.sh
+```
+
+Open the draft under **Releases** on GitHub.
 
 1. Check the tag and the **Previous tag** used for the notes. For a stable release that follows release candidates, select the last stable tag and regenerate the notes.
 2. Add direct commits. Generated notes list merged pull requests only. Compare them with the commits on `main`.
@@ -55,17 +67,11 @@ Open the draft under **Releases** once the tag run finishes.
 3. Confirm **Set as a pre-release** is checked for `-rc.N` tags and clear for stable tags.
 4. Publish.
 
-## Reruns and recovery
+## Recovery
 
-| Situation | What to do |
-| --- | --- |
-| A test failed for an unrelated reason | Rerun the failed jobs. A rerun never creates a second release for the same tag. |
-| A draft or release for the tag already exists | The release job reports it and exits successfully. Delete the draft first if you want CI to create a fresh one. |
-| The release job says the tag is not on `main` | Get the same commit onto `main` with a merge or fast-forward, then rerun. A squash or rebase creates a different commit, so tag that commit under a new version instead. |
-| The tag name is invalid or points at the wrong commit, and nothing was published | Discard the incorrect draft. Choose a fresh version for the corrected commit. Never reuse a pushed tag. |
-| A published release is wrong | Leave the tag in place. Fix `main` and choose a new version using the rules above. |
+If a check fails, fix the problem and rerun the local checks before tagging. If draft creation fails, verify that the tag exists on GitHub and its commit is on `origin/main`. Fetch the latest refs and run the draft script again. It preserves any existing release or draft for the same tag.
 
-Never move a tag that has been pushed. People may already have installed it.
+Never move or reuse a pushed tag. If the tag points to the wrong commit, discard any incorrect draft and choose a fresh version for the corrected commit. Leave published tags intact.
 
 ## Install a pinned tag
 
