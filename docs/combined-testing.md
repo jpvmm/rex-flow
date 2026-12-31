@@ -15,11 +15,11 @@ python3 scripts/test-combined.py --json --base HEAD refs/heads/topic-a -- git di
 
 Use a local branch, tag, `HEAD`, or commit ID. If a branch and tag share a name, use `refs/heads/name` or `refs/tags/name`. The tool rejects ambiguous names, leading dashes, revision expressions such as `HEAD~1`, and the potentially multi-commit names `FETCH_HEAD` and `MERGE_HEAD`.
 
-The tool pins all inputs to commit IDs, copies reachable objects into a fresh repository, and checks out the base with a detached HEAD. It merges each pinned commit in order with `--no-ff`. The first conflict stops the run before tests start. The source checkout, index, refs, config, and other worktrees stay unchanged. Uncommitted files never enter the copy.
+The tool pins all inputs to commit IDs and streams a binary pack into a fresh repository. Git writes the pack and its index there, so the source and temporary directory can use different filesystems. The source checkout, index, refs, config, and other worktrees stay unchanged. Uncommitted files never enter the copy.
 
-Git runs locally with hooks, lazy fetches, and transports disabled. Use complete local history. Shallow repositories are unsupported. Allow space for the reachable history and checkout. The tool removes the copy on normal exit, including conflicts and test failures.
+During preparation, Git disables hooks, lazy fetches, and all transports. It checks out the base with a detached HEAD and merges each pinned commit in order with `--no-ff`. The first conflict stops the run before tests start. Use complete local history. Shallow repositories are unsupported. Allow space for the reachable history and checkout. The tool removes the copy on normal exit, including conflicts and test failures.
 
-The command runs directly at the temporary repository root with closed standard input. Quote arguments for your own shell. The tool passes them through without shell expansion. It supplies a temporary home and temp directory, absolute entries from `PATH`, and Git restrictions. It omits inherited credentials and ignores global and system Git config.
+The command runs directly at the temporary repository root with closed standard input. Quote arguments for your own shell. The tool passes them through without shell expansion. It supplies a temporary home and temp directory and absolute entries from `PATH`. It omits inherited credentials and ignores global and system Git config. Only the test command gets `GIT_ALLOW_PROTOCOL=file`, so tests can clone local fixtures while Git network transports stay disabled.
 
 ## Read the result
 

@@ -11,15 +11,17 @@ import tempfile
 
 
 EXIT_CODES = {"passed": 0, "failed": 1, "error": 2, "conflict": 3}
+GIT = [
+    "git", "--no-lazy-fetch", "--no-replace-objects",
+    "-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false",
+    "-c", "core.warnAmbiguousRefs=true", "-c", "advice.objectNameWarning=true",
+    "-c", "user.name=Combined test", "-c", "user.email=test@example.invalid",
+]
 
 
-def git(env, cwd, *args, input=None):
+def git(env, cwd, *args):
     result = subprocess.run(
-        ["git", "--no-lazy-fetch", "--no-replace-objects",
-         "-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false",
-         "-c", "core.warnAmbiguousRefs=true", "-c", "advice.objectNameWarning=true",
-         "-c", "user.name=Combined test", "-c", "user.email=test@example.invalid", *args],
-        cwd=cwd, env=env, input=input, capture_output=True, encoding="utf-8", errors="replace",
+        [*GIT, *args], cwd=cwd, env=env, capture_output=True, encoding="utf-8", errors="replace",
     )
     # Git can resolve an ambiguous name with a warning and exit successfully.
     if result.returncode or (args[0] == "rev-parse" and result.stderr):
@@ -38,15 +40,27 @@ def pin(env, ref):
     return {"ref": ref, "commit": oid}
 
 
+def copy_objects(env, repo, inputs):
+    # A named pack would stage temporary files in the source object store.
+    revisions = "".join(item["commit"] + "\n" for item in inputs).encode("ascii")
+    with subprocess.Popen([*GIT, "index-pack", "--stdin"], cwd=repo, env=env,
+                          stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as index:
+        with index.stdin:
+            pack = subprocess.run([*GIT, "pack-objects", "--quiet", "--revs", "--stdout"],
+                                  env=env, input=revisions, stdout=index.stdin, stderr=subprocess.PIPE)
+    if pack.returncode:
+        raise RuntimeError(pack.stderr.decode("utf-8", "replace").strip() or "git pack-objects failed")
+    if index.returncode:
+        raise RuntimeError("git index-pack failed")
+
+
 def combine(env, repo, inputs):
     info = git(env, None, "rev-parse", "--show-object-format", "--is-shallow-repository")
     fmt, shallow = info.splitlines()
     if shallow != "false":
         raise ValueError("Use a complete local repository. Shallow history is unsupported.")
     git(env, repo, "init", "--quiet", "--template=", f"--object-format={fmt}")
-    # Write an independent pack directly into the new repo, without a remote or hard links.
-    git(env, None, "pack-objects", "--quiet", "--revs", str(repo / ".git/objects/pack/pack"),
-        input="".join(item["commit"] + "\n" for item in inputs))
+    copy_objects(env, repo, inputs)
     git(env, repo, "checkout", "--quiet", "--detach", inputs[0]["commit"])
     for item in inputs[1:]:
         try:
@@ -81,7 +95,8 @@ def run(args, command, report):
         report.update(combine(env, repo, inputs))
         if report["tree"] is None:
             return
-        result = subprocess.run(command, cwd=repo, env=env, stdin=subprocess.DEVNULL,
+        result = subprocess.run(command, cwd=repo, env=dict(env, GIT_ALLOW_PROTOCOL="file"),
+                                stdin=subprocess.DEVNULL,
                                 stdout=sys.stderr if args.json else None)
         report.update(status="failed" if result.returncode else "passed", test_exit=result.returncode)
 
@@ -110,6 +125,7 @@ def main(argv):
     if args.json:
         print(json.dumps(report))
     else:
+        sys.stdout.reconfigure(errors="backslashreplace")
         for i, item in enumerate(report["inputs"]):
             print("base" if i == 0 else "ref", item["ref"], item["commit"])
         if report["tree"]:
