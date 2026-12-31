@@ -156,7 +156,15 @@ For DeepSeek, `default` selects `workspace-write`. Each run adds its own notes d
 
 If an agent still asks for approval, check the affected conversation. In Codex, use `/permissions` to see or change the current preset. Rex Flow's `status --offline --json` reports `configured_permissions` for future launches and `requested_permissions` for recorded attempts. Older attempts may lack this field. Provider and host policies determine the effective permissions.
 
-Both CLIs can ask whether you trust a new repository before a session starts. This is separate from command approval. In bypass mode, Rex Flow sends the absolute paths for reports in the brief and omits the extra directory that would trigger a separate Claude Code trust prompt for every notes folder.
+### Repository trust
+
+Project trust can activate repository settings and code. Enable `bypass` only for repositories you trust. At launch Rex Flow verifies the Git main checkout and, for a linked worktree, its registration and path back to that checkout. It requests trust for those exact roots only. Claude can name the main checkout even when a worker runs in a linked worktree. Rex Flow passes report paths in the brief and leaves notes directories out of the trust list.
+
+* [Claude Code](https://code.claude.com/docs/en/changelog) 2.1.358 uses `projects[canonicalPath].hasTrustDialogAccepted` in `~/.claude.json`. Rex Flow locks the update and saves the previous file as `~/.claude.json.bak-<timestamp>` before replacing it. Keep these backups private. The entries persist after returning to `default`. To revoke them, close Claude and remove the corresponding acceptance fields from the file.
+* Codex 0.180 receives a `-c` override for this invocation. Rex Flow leaves `config.toml` and separate hook approvals alone. Codex marks this option deprecated. Check compatibility after upgrading.
+* DeepSeek uses the headless permission settings above. It receives no project trust override.
+
+Expect normal provider prompts in `default` mode. In `bypass`, Rex Flow skips automatic trust outside a verified checkout root, for home or its ancestors, and for unsupported Git layouts. It skips Claude updates for a custom `CLAUDE_CONFIG_DIR`, unsafe settings files or detected write conflicts. Other tools should respect the Claude lock. An editor that ignores it can race the final replacement. Provider onboarding, host restrictions and separate approval prompts still apply. Rex Flow never answers prompts for you.
 
 ## Troubleshooting
 

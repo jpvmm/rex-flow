@@ -300,7 +300,94 @@ def executable(agent):
     return cli
 
 
-def agent_command(agent, brief, notes=None, options=(), worker_dir=None):
+def trust_roots(cwd):
+    if any(os.environ.get(key) for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR")):
+        return ()
+    target = Path(cwd).resolve(strict=True)
+    if target != Path(cwd).absolute():
+        return ()
+    anchor, common_dir = git(".", "rev-parse", "--show-toplevel", "--path-format=absolute",
+                             "--git-common-dir").splitlines()
+    common = Path(common_dir)
+    main = common.parent
+    home = Path.home().resolve()
+    if common.name != ".git" or common.resolve(strict=True) != common or not common.is_dir():
+        return ()
+    roots = (main,) if target == main else (main, target)
+    for root in dict.fromkeys((*roots, Path(anchor))):
+        if root == home or root in home.parents or not str(root).isprintable():
+            return ()
+        top, admin, shared = git(root, "rev-parse", "--show-toplevel", "--absolute-git-dir",
+                                 "--path-format=absolute", "--git-common-dir").splitlines()
+        if Path(top) != root or Path(shared) != common or (root / ".git").is_symlink():
+            return ()
+        if root == main:
+            if Path(admin) != common:
+                return ()
+        else:
+            admin = Path(admin)
+            if admin.parent != common / "worktrees" or admin.resolve(strict=True) != admin:
+                return ()
+            backlink = local_file(admin / "gitdir").read_text().rstrip("\n")
+            if Path(backlink) != root / ".git":
+                return ()
+    return roots
+
+
+def trust_claude(roots):
+    def unique_keys(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate Claude setting")
+        return obj
+
+    if os.environ.get("CLAUDE_CONFIG_DIR"):
+        raise ValueError("custom Claude configuration")
+    path = Path.home() / ".claude.json"
+    lock = path.with_suffix(".json.lock")
+    for attempt in range(21):
+        try:
+            lock.mkdir(mode=0o700)
+            break
+        except FileExistsError:
+            if attempt == 20:
+                raise
+            time.sleep(0.05)
+    try:
+        original = local_file(path).read_bytes() if os.path.lexists(path) else None
+        config = json.loads(original, object_pairs_hook=unique_keys) if original is not None else {}
+        if not isinstance(config, dict) or not isinstance(config.setdefault("projects", {}), dict):
+            raise ValueError("invalid Claude projects")
+        changed = False
+        for root in roots:
+            project = config["projects"].setdefault(str(root), {})
+            if not isinstance(project, dict) or not isinstance(project.get("hasTrustDialogAccepted", False), bool):
+                raise ValueError("invalid Claude project")
+            if project.get("hasTrustDialogAccepted") is not True:
+                project["hasTrustDialogAccepted"] = True
+                changed = True
+        if not changed:
+            return
+        if original is not None:
+            backup = path.with_name(f"{path.name}.bak-{time.time_ns()}")
+            with os.fdopen(os.open(backup, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as stream:
+                stream.write(original)
+        with tempfile.TemporaryDirectory(dir=path.parent) as folder:
+            new = Path(folder) / path.name
+            with new.open("x") as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                json.dump(config, stream, indent=2, allow_nan=False)
+            if original is None:
+                os.link(new, path)
+            elif local_file(path).read_bytes() == original:
+                os.replace(new, path)
+            else:
+                raise ValueError("Claude settings changed")
+    finally:
+        lock.rmdir()
+
+
+def agent_command(agent, brief, notes=None, options=(), worker_dir=None, cwd=None):
     cli = executable(agent)
     mode = permission_mode()
     if agent == "deepseek":
@@ -315,10 +402,18 @@ def agent_command(agent, brief, notes=None, options=(), worker_dir=None):
     argv = [cli]
     if agent == "codex":
         argv.extend(options)
-    # Claude prompts to trust each added directory, even in bypass mode.
-    # Codex can reject additional roots before a new worktree is trusted.
     if mode == "bypass":
         argv.append(BYPASS_FLAGS[agent])
+        try:
+            roots = trust_roots(cwd or Path.cwd())
+            if roots and agent == "claude":
+                trust_claude(roots)
+            elif roots:
+                entries = ", ".join(json.dumps(str(root), ensure_ascii=False) + ' = { trust_level = "trusted" }'
+                                    for root in roots)
+                argv.extend(["-c", "projects={ " + entries + " }"])
+        except (Error, OSError, ValueError, RuntimeError):
+            print(f"Could not verify {agent} project trust. The provider may ask for confirmation.", file=sys.stderr)
     elif notes and agent == "claude":
         argv.extend(["--add-dir", str(notes)])
     if agent == "claude":
@@ -402,7 +497,7 @@ def chat(agent, resume=None):
 
 
 def open_tab(session, cwd, label, agent, brief, notes=None, options=(), worker_dir=None, exit_file=""):
-    argv, mode = agent_command(agent, brief, notes, options, worker_dir)
+    argv, mode = agent_command(agent, brief, notes, options, worker_dir, cwd)
     if agent == "deepseek":
         argv = runtime.interactive(exit_file, str(cwd), *argv, script=runtime.BACKGROUND)
     elif agent == "codex":
@@ -726,7 +821,8 @@ class Project:
         runtime.prepare(run, target, name, role, mode, notes)
         worker_dir = run["cwd"] if role == "worker" else None
         if mode == "background":
-            argv, run["requested_permissions"] = agent_command(run["agent"], brief, notes, options, worker_dir)
+            argv, run["requested_permissions"] = agent_command(
+                run["agent"], brief, notes, options, worker_dir, run["cwd"])
             self.save()
             try:
                 runtime.create(rex, run, argv)

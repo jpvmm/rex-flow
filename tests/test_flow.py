@@ -647,6 +647,7 @@ sys.exit(int(os.environ['STUB_EXIT']))
         new_work = flow.Project().home / "csv/code"
         self.assertEqual(cmd[1:5], ("fork", "--cd", str(new_work), session))
         self.assertIn("--dangerously-bypass-approvals-and-sandbox", cmd)
+        self.assertIn(json.dumps(str(new_work)), cmd[cmd.index("-c") + 1])
         self.assertNotIn("--last", cmd)
         self.cli("spawn", "lint", "codex", "Lint parse.py", "--fresh", "--reason", "Independent check.")
         self.assertNotIn("fork", self.tabs["pane-3"])
@@ -1127,6 +1128,76 @@ sys.exit(int(os.environ['STUB_EXIT']))
         self.assertEqual(json.loads(path.read_text()), {"theme": "dark", "projects": {
             str(self.repo): {"count": 4, "hasTrustDialogAccepted": True}}})
         self.assertEqual([b.read_text() for b in path.parent.glob(".claude.json.bak-*")], [original])
+
+    def test_project_trust_requires_verified_checkout(self):
+        other = self.base / "other"
+        other.mkdir()
+        flow.git(other, "init")
+        nested = self.repo / "nested"
+        nested.mkdir()
+        fake = self.base / "fake"
+        fake.mkdir()
+        (fake / ".git").write_text(f"gitdir: {self.repo}/.git\n")
+        with patch.object(flow, "permission_mode", return_value="bypass"):
+            for folder in (other, nested, fake, self.base, Path("/")):
+                with self.subTest(folder=folder):
+                    argv, _ = flow.agent_command("codex", None, cwd=folder)
+                    self.assertNotIn("-c", argv)
+            with patch.object(Path, "home", return_value=self.repo):
+                self.assertNotIn("-c", flow.agent_command("codex", None)[0])
+
+    def test_project_trust_skips_unsafe_claude_settings(self):
+        path = Path.home() / ".claude.json"
+        path.parent.mkdir()
+        with patch.object(flow, "permission_mode", return_value="bypass"), contextlib.redirect_stderr(io.StringIO()):
+            for content in ("{", "[]", '{"projects": []}', '{"projects": {}, "projects": {}}'):
+                path.write_text(content)
+                flow.agent_command("claude", None)
+                self.assertEqual(path.read_text(), content)
+            path.unlink()
+            target = self.base / "settings"
+            target.write_text("{}")
+            path.symlink_to(target)
+            flow.agent_command("claude", None)
+            self.assertTrue(path.is_symlink())
+            self.assertEqual(target.read_text(), "{}")
+            self.assertFalse(list(path.parent.glob(".claude.json.bak-*")))
+
+    def test_project_trust_concurrent_launches_and_external_edit(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        path = Path.home() / ".claude.json"
+        path.parent.mkdir()
+        work = self.base / "linked"
+        flow.git(self.repo, "worktree", "add", "--detach", str(work))
+        with patch.object(flow, "permission_mode", return_value="bypass"):
+            with ThreadPoolExecutor(2) as pool:
+                list(pool.map(lambda cwd: flow.agent_command("claude", None, cwd=cwd), [self.repo, work]))
+            self.assertEqual(set(json.loads(path.read_text())["projects"]), {str(self.repo), str(work)})
+            path.write_text("{}")
+            dump = json.dump
+
+            def concurrent_write(*args, **kwargs):
+                path.write_text('{"theme":"light"}')
+                dump(*args, **kwargs)
+
+            with patch.object(json, "dump", concurrent_write), contextlib.redirect_stderr(io.StringIO()):
+                flow.agent_command("claude", None)
+            self.assertEqual(path.read_text(), '{"theme":"light"}')
+
+    def test_project_trust_checked_retry_and_tab(self):
+        path = Path.home() / ".claude.json"
+        path.parent.mkdir()
+        self.cli("spawn", "fix", "claude", "Fix totals", "--tab")
+        self.assertFalse(path.exists())
+        self.tabs.clear()
+        self.fail_launch = True
+        with self.assertRaisesRegex(flow.Error, "timeout"):
+            self.cli("resume", "fix", "--fresh", "--tab")
+        self.fail_launch = False
+        with patch.object(flow, "permission_mode", return_value="bypass"):
+            self.cli("resume", "fix", "--checked", "--tab")
+        self.assertIn(self.folders["pane-0"], json.loads(path.read_text())["projects"])
 
     def test_all_agent_launches_honor_user_bypass(self):
         pref = Path.home() / ".config/rex/flow-permissions"
