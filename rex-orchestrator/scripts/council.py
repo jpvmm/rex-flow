@@ -38,15 +38,34 @@ def report(record, role):
         return ""
     if not runtime.report_ready(run):
         return ""
+    path = local_file(Path(run["output"]))
     try:
-        marker, _, body = local_file(Path(run["output"])).read_text(encoding="utf-8").partition("\n")
-    except (OSError, UnicodeDecodeError):
+        marker, _, body = path.read_text(encoding="utf-8").partition("\n")
+    except FileNotFoundError:
         return ""
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"Expected UTF-8 in {path}: {exc}") from exc
     return body.strip() if marker == "COMPLETE " + record["base"] else ""
 
 
-def summary(record, live=None):
-    ready = [role for role in ROLES if report(record, role)]
+STRICT = object()
+
+
+def summary(record, live=STRICT):
+    """Omit live to decide launches. An invalid report then raises, because pending means it is safe to retry.
+
+    Display always passes live, or None when unavailable. An invalid report then leaves only its role pending.
+    """
+    strict = live is STRICT
+    live = None if strict else live
+    ready = []
+    for role in ROLES:
+        try:
+            if report(record, role):
+                ready.append(role)
+        except (OSError, ValueError):
+            if strict:
+                raise
     pending = [role for role in ROLES if role not in ready]
     uncertain = [role for role, runs in record["members"].items() if runs and role in pending and not runs[-1].get("block")]
     panes = {}
