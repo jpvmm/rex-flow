@@ -125,6 +125,10 @@ For `spawn`, `parallel`, `run`, `resume`, `review`, `handoff` and `council start
 
 ## Optional DeepSeek provider
 
+With the [Rex shortcuts](../README.md#optional-rex-shortcuts) loaded, press **Ctrl+Shift+Cmd+D** or choose **New Tab: DeepSeek**. The new tab runs `dsh tui --new` in the focused terminal’s working directory. It uses the provider and model selected in your local TUI profile. This interactive session runs independently of managed workers.
+
+Check `dsh tui --help` in your chosen shell first. The shortcut requires a compatible TUI profile with `--new` support. If you only have the headless CLI, you can still use the managed roles below. Rex Flow does not install a TUI or copy credentials.
+
 Use the official `@deepseek-ai/dsh` executable on PATH. Check `dsh headless --help` for `--permission-mode`, `--approval-policy` and `--add-dir`. Configure credentials for the headless profile in the launch environment, for example through `DEEPSEEK_API_KEY`. Keep secrets out of goals, notes and plans. The shipped headless profile ignores GUI sign-ins. `rex-flow doctor` checks executable discovery only. Setup leaves DeepSeek optional.
 
 Choose DeepSeek explicitly. These examples are separate requests.

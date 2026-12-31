@@ -89,6 +89,15 @@ rex.action{
 rex.bind("ctrl+cmd+o", "rex_flow_chat")
 
 rex.action{
+  name = "deepseek",
+  title = "New Tab: DeepSeek",
+  run = function(ctx)
+    open_tab("DeepSeek", flow_terminal(focused_cwd(ctx), [[ exec dsh tui --new ]]))
+  end,
+}
+rex.bind("ctrl+cmd+shift+d", "deepseek")
+
+rex.action{
   name = "rex_flow_agents",
   title = "Rex Flow: Show Agents",
   run = function(ctx)

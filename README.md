@@ -49,6 +49,7 @@ dofile(os.getenv("HOME") .. "/rex-flow/rex-flow.lua")
 | **Ctrl+Cmd+N** | Picks or creates a folder and starts a Codex Orchestrator there |
 | **Ctrl+Cmd+O** | Picks a Rex session, then an open, new or saved Codex conversation |
 | **Ctrl+Cmd+B** | Shows or reopens Agents beside the focused project terminal |
+| **Ctrl+Shift+Cmd+D** | Opens a fresh [DeepSeek terminal](docs/operations.md#optional-deepseek-provider) in the focused folder |
 
 To open Claude, choose **Rex: Talk to Claude** from the command palette. The pickers and palette actions come from [rex-flow.lua](rex-flow.lua).
 
