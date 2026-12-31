@@ -6,16 +6,25 @@ CI never creates, moves or deletes tags, and it never publishes a release.
 
 ## Choose the version
 
-Tags must match `vMAJOR.MINOR.PATCH` or `vMAJOR.MINOR.PATCH-rc.N`, with `N` starting at 1 and no leading zeros. Any other `v*` tag fails the release job.
+Rex Flow follows [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html). The public interface includes documented CLI commands and flags, exit codes, JSON output fields, configuration keys and on-disk formats that users must maintain. Internal Python helpers are private.
 
-| Change since the last release | Bump | Example |
+Compare all changes against the last published non-prerelease version. Choose the largest applicable bump and reset lower components to zero.
+
+**Before 1.0.0**, the public interface is still evolving. Rex Flow uses PATCH for compatible fixes and MINOR for new features, deprecations or incompatible changes. Highlight breaking changes and migration steps in the release notes. For example, adding the optional DeepSeek provider to `0.1.0` calls for `0.2.0`. Release `1.0.0` when the public interface is ready for a stability commitment.
+
+**From 1.0.0 onward**, use these rules.
+
+| Change | Bump | Example |
 | --- | --- | --- |
-| Breaking change to commands, files or setup | MAJOR | `v1.4.2` to `v2.0.0` |
-| New behavior that stays compatible | MINOR | `v1.4.2` to `v1.5.0` |
-| Fixes only | PATCH | `v1.4.2` to `v1.4.3` |
-| Candidate for any of the above | `-rc.N` | `v1.5.0-rc.1`, then `v1.5.0` |
+| Incompatible public interface change | MAJOR | `1.4.2` → `2.0.0` |
+| Compatible feature or public deprecation | MINOR | `1.4.2` → `1.5.0` |
+| Compatible bug fix | PATCH | `1.4.2` → `1.4.3` |
 
-The first release is `v0.1.0`. Tag `v0.1.0-rc.1` first if you want a trial run of the process. Release candidates become drafts marked as pre-releases.
+## Tag format
+
+The Git tag adds a `v` prefix to the version. Rex Flow accepts `vMAJOR.MINOR.PATCH` and release candidates of the form `vMAJOR.MINOR.PATCH-rc.N`. Start `N` at 1 and increment it for each candidate. Omit leading zeros. For example, `v0.2.0-rc.1` precedes `v0.2.0`.
+
+CI checks the tag format and ancestry. Maintainers choose the version bump. The release workflow marks candidates as pre-releases and rejects other `v*` formats, including build metadata and other prerelease labels.
 
 ## Tag the release
 
@@ -24,8 +33,9 @@ The tagged commit must already be on `main`, must include `.github/workflows/ci.
 ```sh
 git switch main
 git pull --ff-only
-git tag -a v0.1.0 -m "Rex Flow v0.1.0"
-git push origin v0.1.0
+version=0.2.0  # replace with the chosen version
+git tag -a "v$version" -m "Rex Flow v$version"
+git push origin "refs/tags/v$version"
 ```
 
 Use an annotated tag (`-a`) so the tag records who created it and when. Push only the one tag, never `--tags`.
@@ -52,8 +62,8 @@ Open the draft under **Releases** once the tag run finishes.
 | A test failed for an unrelated reason | Rerun the failed jobs. A rerun never creates a second release for the same tag. |
 | A draft or release for the tag already exists | The release job reports it and exits successfully. Delete the draft first if you want CI to create a fresh one. |
 | The release job says the tag is not on `main` | Get the same commit onto `main` with a merge or fast-forward, then rerun. A squash or rebase creates a different commit, so tag that commit under a new version instead. |
-| The tag name is invalid or points at the wrong commit, and nothing was published | Delete the draft if one exists, delete the tag with `git push origin :refs/tags/TAG` and `git tag -d TAG`, then tag again. |
-| A published release is wrong | Leave the tag in place. Fix `main` and release the next PATCH version. |
+| The tag name is invalid or points at the wrong commit, and nothing was published | Discard the incorrect draft. Choose a fresh version for the corrected commit. Never reuse a pushed tag. |
+| A published release is wrong | Leave the tag in place. Fix `main` and choose a new version using the rules above. |
 
 Never move a tag that has been pushed. People may already have installed it.
 

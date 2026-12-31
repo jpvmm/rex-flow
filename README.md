@@ -78,6 +78,10 @@ Ask “Show my agents here” to add the panel. Delegated work starts from a cle
 
 **Keep the worker running.** In Agents, select a managed worker and press **Enter** to see its terminal. Return focus to Agents and press **Esc** to hide it. **Q** closes the panel. **Ctrl+Cmd+B** brings the panel back. Closing the worker’s own pane ends its process.
 
+## Releases
+
+Rex Flow uses [Semantic Versioning 2.0.0](RELEASING.md#choose-the-version). During initial development (`0.x`), a minor release can include breaking changes. Check the [release notes](https://github.com/jpvmm/rex-flow/releases) before upgrading, or [install a specific version](RELEASING.md#install-a-pinned-tag).
+
 ## Guides
 
 | Guide | Use it for |
