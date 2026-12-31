@@ -149,6 +149,32 @@ print(sys.argv[1:])
         self.assertIsNone(report["test_exit"])
         self.assertFalse((self.home / "git-remote-trap.ran").exists())
 
+    def test_pack_leaves_source_object_directory_untouched(self):
+        (self.repo / "binary").write_bytes(bytes(range(256)) * 1024)
+        self.git("add", "binary")
+        self.git("commit", "-qm", "binary data")
+        packs = self.repo / ".git/objects/pack"
+        # A temporary pack renamed out of the source still changes the directory mtime.
+        os.utime(packs, (1, 1))
+        before = packs.stat().st_mtime_ns
+        self.invoke("--base", self.base, "HEAD", "--", "git", "fsck", "--full")
+        self.assertEqual(packs.stat().st_mtime_ns, before)
+
+    def test_command_can_clone_local_fixtures_only(self):
+        check = """
+import os, subprocess
+subprocess.check_call(['git', 'clone', '--bare', '.', 'fixture.git'])
+assert os.environ['GIT_ALLOW_PROTOCOL'] == 'file'
+"""
+        self.invoke("--base", "main", "HEAD", "--", sys.executable, "-c", check)
+
+    def test_report_escapes_refs_outside_stdout_encoding(self):
+        self.git("branch", "日本")
+        result = self.invoke("--base", "main", "日本", "--", "git", "status", "--short",
+                             PYTHONIOENCODING="ascii:strict")
+        self.assertIn(r"ref \u65e5\u672c " + self.base, result.stdout)
+        self.assertIn("tests passed (exit 0)", result.stdout)
+
     def test_rejects_ambiguous_invalid_and_missing_inputs(self):
         self.git("tag", "main")
         self.git("tag", "blob", self.git("rev-parse", "HEAD:shared file"))
