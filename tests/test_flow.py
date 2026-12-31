@@ -21,6 +21,8 @@ class FlowTest(unittest.TestCase):
         self.stack = contextlib.ExitStack()
         self.addCleanup(self.stack.close)
         self.base = Path(self.stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        self.stack.enter_context(patch.dict(os.environ, {"HOME": str(self.base / "user")}))
+        os.environ.pop("CLAUDE_CONFIG_DIR", None)
         self.repo = self.base / "sample project"
         self.repo.mkdir()
         self.stack.callback(os.chdir, Path.cwd())
@@ -1114,6 +1116,18 @@ sys.exit(int(os.environ['STUB_EXIT']))
         command, _ = flow.agent_command("claude", brief, notes)
         self.assertEqual(command, ["/bin/claude", "--dangerously-skip-permissions", "--", brief])
 
+    def test_claude_project_trust_preserves_settings_and_backs_up_once(self):
+        path = Path.home() / ".claude.json"
+        path.parent.mkdir()
+        original = json.dumps({"theme": "dark", "projects": {str(self.repo): {"count": 4}}})
+        path.write_text(original)
+        with patch.object(flow.os, "execv"), patch.object(flow, "permission_mode", return_value="bypass"):
+            self.cli("chat", "claude")
+            self.cli("chat", "claude")
+        self.assertEqual(json.loads(path.read_text()), {"theme": "dark", "projects": {
+            str(self.repo): {"count": 4, "hasTrustDialogAccepted": True}}})
+        self.assertEqual([b.read_text() for b in path.parent.glob(".claude.json.bak-*")], [original])
+
     def test_all_agent_launches_honor_user_bypass(self):
         pref = Path.home() / ".config/rex/flow-permissions"
         pref.parent.mkdir(parents=True)
@@ -1125,13 +1139,24 @@ sys.exit(int(os.environ['STUB_EXIT']))
                 self.cli("chat", Path(provider).name)
             path, argv = launch.call_args.args
             self.assertEqual(path, provider)
-            self.assertEqual(argv[:-1], [provider, flag, "--"])
+            expected = [provider, flag]
+            if provider == "/bin/codex":
+                expected += ["-c", 'projects={ "' + str(self.repo) + '" = { trust_level = "trusted" } }']
+            self.assertEqual(argv[:-1], [*expected, "--"])
             self.assertIn("rex-orchestrator", argv[-1])
         self.cli("auto", "plan")
         self.cli("spawn", "login", "claude", "fix")
         self.finish("login", "login", "code")
         self.cli("council", "start", "design", "Which design?")
         tabs = list(self.tabs.values())
+        trusted = {str(self.repo)}
+        for pane, argv in self.tabs.items():
+            if argv[0] == "/bin/claude":
+                trusted.add(self.folders[pane])
+            else:
+                self.assertIn(json.dumps(self.folders[pane]), argv[argv.index("-c") + 1])
+        self.assertEqual(json.loads((Path.home() / ".claude.json").read_text())["projects"],
+                         {path: {"hasTrustDialogAccepted": True} for path in trusted})
         self.tabs.clear()
         self.cli("handoff", "login")
         self.assertEqual(self.tabs["pane-0"][0], "/bin/codex")
@@ -1142,6 +1167,9 @@ sys.exit(int(os.environ['STUB_EXIT']))
         self.assertEqual(len(tabs), 9)
         for argv in tabs:
             self.assertEqual(argv.count(flags[argv[0]]), 1)
+            if argv[0] == "/bin/codex":
+                self.assertIn(json.dumps(str(self.repo)), argv[argv.index("-c") + 1])
+                self.assertNotIn("--dangerously-bypass-hook-trust", argv)
             self.assertEqual(argv[-2], "--")
             self.assertTrue(argv[-1])
 
