@@ -1117,6 +1117,31 @@ sys.exit(int(os.environ['STUB_EXIT']))
         command, _ = flow.agent_command("claude", brief, notes)
         self.assertEqual(command, ["/bin/claude", "--dangerously-skip-permissions", "--", brief])
 
+    def test_standalone_terminals_share_mode_in_project_subdirectory(self):
+        Path.home().mkdir(exist_ok=True)
+        nested = self.repo / "src"
+        nested.mkdir()
+        os.chdir(nested)
+        with patch.object(flow.os, "execv") as launch, patch.object(flow.os, "execve") as tui:
+            for agent in ("claude", "codex"):
+                self.cli("terminal", agent)
+                self.assertEqual(launch.call_args.args[1], ["/bin/" + agent])
+            self.cli("terminal", "deepseek")
+            self.assertEqual(tui.call_args.args[2], dict(os.environ))
+            with patch.object(flow, "permission_mode", return_value="bypass"):
+                self.cli("terminal", "claude")
+                self.assertEqual(launch.call_args.args[1], ["/bin/claude", "--dangerously-skip-permissions"])
+                projects = json.loads((Path.home() / ".claude.json").read_text())["projects"]
+                self.assertEqual(set(projects), {str(self.repo)})
+                self.cli("terminal", "codex")
+                args = launch.call_args.args[1]
+                self.assertIn("--dangerously-bypass-approvals-and-sandbox", args)
+                self.assertIn(json.dumps(str(self.repo)), args[args.index("-c") + 1])
+                self.cli("terminal", "deepseek")
+                self.assertEqual(tui.call_args.args[1], ["/bin/dsh", "tui", "--new"])
+                self.assertEqual(tui.call_args.args[2]["DSH_PERMISSION_MODE"], "danger-full-access")
+            self.assertEqual(Path.cwd(), nested)
+
     def test_claude_project_trust_preserves_settings_and_backs_up_once(self):
         path = Path.home() / ".claude.json"
         path.parent.mkdir()

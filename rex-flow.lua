@@ -169,7 +169,7 @@ rex.action{
   name = "deepseek",
   title = "New Tab: DeepSeek",
   run = function(ctx)
-    open_tab("DeepSeek", flow_terminal(ctx, focused_cwd(ctx), [[ exec dsh tui --new ]]))
+    open_tab("DeepSeek", flow_terminal(ctx, focused_cwd(ctx), [[ exec "$@" ]], "terminal", "deepseek"))
   end,
 }
 rex.bind("ctrl+cmd+shift+d", "deepseek")

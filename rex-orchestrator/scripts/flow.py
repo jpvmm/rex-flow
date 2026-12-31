@@ -307,11 +307,11 @@ def executable(agent):
 def trust_roots(cwd):
     if any(os.environ.get(key) for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR")):
         return ()
-    target = Path(cwd).resolve(strict=True)
-    if target != Path(cwd).absolute():
-        return ()
-    anchor, common_dir = git(".", "rev-parse", "--show-toplevel", "--path-format=absolute",
+    anchor, common_dir = git(Path.cwd(), "rev-parse", "--show-toplevel", "--path-format=absolute",
                              "--git-common-dir").splitlines()
+    target = Path(anchor if cwd is None else cwd)
+    if target.resolve(strict=True) != target:
+        return ()
     common = Path(common_dir)
     main = common.parent
     home = Path.home().resolve()
@@ -409,7 +409,7 @@ def agent_command(agent, brief, notes=None, options=(), worker_dir=None, cwd=Non
     if mode == "bypass":
         argv.append(BYPASS_FLAGS[agent])
         try:
-            roots = trust_roots(cwd or Path.cwd())
+            roots = trust_roots(cwd)
             if roots and agent == "claude":
                 trust_claude(roots)
             elif roots:
@@ -476,6 +476,17 @@ def coordinator_monitor(anchor):
             open_monitor(root, anchor)
         except FAILURES as exc:
             print(f"Agent monitor unavailable: {exc}", file=sys.stderr)
+
+
+def terminal(agent):
+    if agent == "deepseek":
+        argv = [executable(agent), "tui", "--new"]
+        env = os.environ.copy()
+        if permission_mode() == "bypass":
+            env["DSH_PERMISSION_MODE"] = "danger-full-access"
+        return os.execve(argv[0], argv, env)
+    argv, _ = agent_command(agent, None)
+    return os.execv(argv[0], argv)
 
 
 def chat(agent, resume=None):
@@ -1852,6 +1863,8 @@ def parser():
     delegation.arguments(sub.add_parser("decide", help="Choose a strategy without launching agents"), PROVIDERS)
     sub.add_parser("refresh", help="Read the installed coordinator and shortcut instructions").add_argument(
         "--since", metavar="REVISION", help="Skip unchanged instructions already loaded in this conversation")
+    shell = sub.add_parser("terminal", help="Open a provider directly with the Rex Flow permission mode")
+    shell.add_argument("agent", choices=PROVIDERS)
     chat_parser = sub.add_parser("chat", help="Start a coordinator in this pane")
     chat_parser.add_argument("agent", choices=HOSTS)
     chat_parser.add_argument("--resume", metavar="UUID", help="Reopen the selected Codex conversation")
@@ -1961,6 +1974,8 @@ def execute(args):
         return print(runtime.shell_path())
     if args.action == "refresh":
         return refresh(args.since)
+    if args.action == "terminal":
+        return terminal(args.agent)
     if args.action == "chat":
         return chat(args.agent, args.resume)
     if args.action == "conversations":

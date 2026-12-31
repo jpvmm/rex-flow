@@ -156,15 +156,17 @@ For DeepSeek, `default` selects `workspace-write`. Each run adds its own notes d
 
 If an agent still asks for approval, check the affected conversation. In Codex, use `/permissions` to see or change the current preset. Rex Flow's `status --offline --json` reports `configured_permissions` for future launches and `requested_permissions` for recorded attempts. Older attempts may lack this field. Provider and host policies determine the effective permissions.
 
+Use `rex-flow terminal claude`, `rex-flow terminal codex` or `rex-flow terminal deepseek` to open a standalone session with the same permission preference as the coordinator. The DeepSeek shortcut uses this command. In bypass mode it sets `DSH_PERMISSION_MODE=danger-full-access` for the TUI process only. The TUI profile must support this variable. Direct launches outside Rex Flow keep the provider’s own settings.
+
 ### Repository trust
 
 Project trust can activate repository settings and code. Enable `bypass` only for repositories you trust. At launch Rex Flow verifies the Git main checkout and, for a linked worktree, its registration and path back to that checkout. It requests trust for those exact roots only. Claude can name the main checkout even when a worker runs in a linked worktree. Rex Flow passes report paths in the brief and leaves notes directories out of the trust list.
 
-* [Claude Code](https://code.claude.com/docs/en/changelog) 2.1.358 uses `projects[canonicalPath].hasTrustDialogAccepted` in `~/.claude.json`. Rex Flow locks the update and saves the previous file as `~/.claude.json.bak-<timestamp>` before replacing it. Keep these backups private. The entries persist after returning to `default`. To revoke them, close Claude and remove the corresponding acceptance fields from the file.
-* Codex 0.180 receives a `-c` override for this invocation. Rex Flow leaves `config.toml` and separate hook approvals alone. Codex marks this option deprecated. Check compatibility after upgrading.
+* [Claude Code](https://code.claude.com/docs/en/changelog) 2.1.358 uses `projects[canonicalPath].hasTrustDialogAccepted` in `~/.claude.json`. Rex Flow locks the update and saves the previous file as `~/.claude.json.bak-<timestamp>` before replacing it. Keep these backups private and remove older copies when no longer needed. The entries persist after returning to `default`. To revoke them, close Claude and remove the corresponding acceptance fields from the file.
+* Codex 0.180 receives a `-c` override for this invocation. This overrides even an explicit untrusted entry for the same project during this invocation. Rex Flow leaves `config.toml` and separate hook approvals alone. Codex marks this option deprecated. Check compatibility after upgrading.
 * DeepSeek uses the headless permission settings above. It receives no project trust override.
 
-Expect normal provider prompts in `default` mode. In `bypass`, Rex Flow skips automatic trust outside a verified checkout root, for home or its ancestors, and for unsupported Git layouts. It skips Claude updates for a custom `CLAUDE_CONFIG_DIR`, unsafe settings files or detected write conflicts. Other tools should respect the Claude lock. An editor that ignores it can race the final replacement. Provider onboarding, host restrictions and separate approval prompts still apply. Rex Flow never answers prompts for you.
+Expect normal provider prompts in `default` mode. In `bypass`, Rex Flow skips automatic trust outside a verified Git checkout, for home or its ancestors, and for unsupported Git layouts. It skips Claude updates for a custom `CLAUDE_CONFIG_DIR`, unsafe settings files or detected write conflicts. Other tools should respect the Claude lock. An editor that ignores it can race the final replacement. Provider onboarding, host restrictions and separate approval prompts still apply. Rex Flow never answers prompts for you.
 
 ## Troubleshooting
 
