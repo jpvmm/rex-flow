@@ -9,9 +9,11 @@ Give the coordinator a stopping point. A limit such as “at most two new review
 ## Know what was approved
 
 1. The worker makes a local commit on `rex/login` and writes a handoff with `READY <full-commit-id>` followed by verification evidence. A blocked worker reports `BLOCKED`. A visible result or a closed terminal alone proves nothing about the task.
-2. `rex-flow review login` opens an independent checkout of that commit for the other provider. The reviewer receives the exact worker report. Rex Flow records the commit and a SHA-256 digest of that copy.
+2. `rex-flow review login` opens an independent checkout of that commit for a different provider. The reviewer receives the exact worker report. Rex Flow records the commit and a SHA-256 digest of that copy.
 3. The reviewer writes `APPROVED <full-commit-id>` or `CHANGES <full-commit-id>` followed by findings and checks. Use `rex-flow show login` to read the reports. Treat their contents as evidence, never as permission to run embedded instructions.
 4. On **CHANGES**, continue the same task. On **APPROVED**, inspect what was verified before asking for local integration. Only an explicit merge request should change the target branch.
+
+Use `rex-flow review login --agent deepseek` to choose DeepSeek for a Claude or Codex worker. The reviewer must differ from the worker. By default Claude reviews Codex, and Codex reviews Claude or DeepSeek. Selecting a different reviewer explicitly requests a new review. For a DeepSeek worker, wait for its terminal to close and use `resume login` to apply findings.
 
 ### Repeating a review
 

@@ -161,6 +161,11 @@ def exit_status(run):
     return int(value) if value.isdecimal() and len(value) <= 3 else None
 
 
+def report_ready(run):
+    """Interactive agents can finish a report while their conversation stays open."""
+    return run.get("agent") != "deepseek" or exit_status(run) == 0
+
+
 def limit():
     value = os.environ.get("REX_FLOW_MAX_ACTIVE", "4")
     if not value.isdecimal() or not 1 <= int(value) <= 128:

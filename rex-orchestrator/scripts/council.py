@@ -4,6 +4,7 @@ import hashlib
 from pathlib import Path
 
 from project_memory import local_file
+import runtime
 
 
 ROLES = {
@@ -32,11 +33,12 @@ def report(record, role):
     runs = record["members"][role]
     if not runs:
         return ""
-    if not runs[-1].get("block"):
-        from runtime import exit_status
-        if not runs[-1].get("launch_id") or exit_status(runs[-1]) != 0:
-            return ""
-    path = local_file(Path(runs[-1]["output"]))
+    run = runs[-1]
+    if not run.get("block") and (not run.get("launch_id") or runtime.exit_status(run) != 0):
+        return ""
+    if not runtime.report_ready(run):
+        return ""
+    path = local_file(Path(run["output"]))
     if not path.exists():
         return ""
     marker, _, body = path.read_text().partition("\n")

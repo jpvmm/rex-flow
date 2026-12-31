@@ -50,7 +50,7 @@ records = checks.status_records
 
 
 def reported_by(records, provider):
-    aliases = {"claude", "claude-code"} if provider == "claude" else {provider}
+    aliases = {"claude": ("claude", "claude-code"), "deepseek": ("deepseek", "dsh")}.get(provider, (provider,))
     return [r for r in (records or []) if (r.get("effective_app") or r.get("app")) in aliases]
 
 
