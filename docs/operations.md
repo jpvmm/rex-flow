@@ -1,0 +1,153 @@
+# Sessions and the Agents panel
+
+[Home](../README.md) · [Workflows](workflows.md) · [Reviews](reviews.md) · [Test the setup](testing.md)
+
+Use the Orchestrator for decisions and the **Agents** split for visibility. A **session** groups tabs, a tab can contain several terminal **panes**, and a managed agent can run in a Rex terminal without a visible pane. Showing or hiding that terminal changes its position. It keeps its process and conversation.
+
+## Installation and updates
+
+Follow [Install on macOS](../README.md#install-on-macos) first. Setup links `~/.local/bin/rex-flow` to the launcher and the Orchestrator plus seven shortcut skills into both `~/.agents/skills` and `~/.claude/skills`. A conflicting file stops setup. Check where the existing link points before changing it. The examples use `rex-flow` for brevity. If `~/.local/bin` is outside your PATH, use `~/.local/bin/rex-flow`.
+
+To include the optional [pstack port](https://github.com/mbokinala/pstack), run `python3 ~/rex-flow/rex-orchestrator/scripts/flow.py setup --with-pstack`. This needs Node.js 22+ and npx. It installs the full bundle globally for providers missing the poteto-mode skill. Without it, workers receive explicit testing and evidence instructions.
+
+For an installation linked to the clone in the README, check `git -C ~/rex-flow status -sb` and preserve any local edits before updating.
+
+```sh
+git -C ~/rex-flow pull --ff-only
+```
+
+A custom installation may point to a separate copy. Check `ls -l ~/.local/bin/rex-flow` to locate the active launcher. Choose **Reload Config** after changing the Lua bindings. The next CLI invocation uses the installed Python files.
+
+### Bash and Zsh
+
+Run `~/.local/bin/rex-flow shell` to print the executable selected for new Rex Flow terminals. The same path appears in `doctor`. The launcher reads `REX_FLOW_SHELL` first, then `SHELL`. When both are empty it checks the account’s login shell. If the default shell is unsupported, it tries `/bin/zsh` and then `/bin/bash`. An invalid explicit override stops the launch.
+
+To try Bash from a project terminal without changing your account settings, run these commands in the same shell.
+
+```sh
+export REX_FLOW_SHELL=/bin/bash
+~/.local/bin/rex-flow shell
+~/.local/bin/rex-flow chat codex
+```
+
+Use `unset REX_FLOW_SHELL` to return to automatic selection. The override accepts `bash`, `zsh` or an absolute executable path such as `/opt/homebrew/bin/bash`. It applies to processes that inherit it. Keyboard shortcuts use the Rex server’s environment. Exporting a variable inside one pane does not update an already running server. Plain shell sessions opened with **Cmd+N** keep Rex’s normal shell.
+
+Rex Flow launches interactive, non-login shells with `-ic` for shortcuts, restored conversations, the Agents panel, workers, reviewers and councils. Put PATH and nvm initialization in `~/.bashrc` for Bash or `~/.zshrc` for Zsh. If Bash only finds your tools in a login terminal, check whether the setup lives exclusively in `~/.bash_profile`. Keep startup files from changing the working directory. A detached worker exits with code 125 if the shell leaves its assigned checkout.
+
+To check the same startup environment without starting an agent, run the following command from a Rex terminal.
+
+```sh
+"$(~/.local/bin/rex-flow shell)" -ic 'command -v codex; command -v claude'
+```
+
+### Already in a conversation
+
+> Refresh the installed Rex Flow instructions and project memory. Tell me what changed and keep the current task.
+
+Before each project task or follow-up, the coordinator checks the installed Rex Orchestrator and seven shortcut skills. It loads the instructions on first use and whenever their contents change. In a Git project, it checks a separate revision for project notes, coordinator checkpoints and recent task IDs. Each chat reads the project context on first use and again when that revision changes.
+
+The coordinator uses `rex-flow refresh` for the first read and `refresh --since REVISION` after it has loaded that skill revision. “Unchanged” refers to the installed skills. A new or unknown project revision still calls for `memory show --coordinator`. After context loss, read both again in full.
+
+Older chats can discover updated instructions through `doctor`, `status --json` or `agents --json`. Refresh reads local files and reports a revision without printing private notes. It does not pull from GitHub, inject messages into other terminals or restart running agents. Workers keep the brief and memory snapshot they received at launch.
+
+## Choose a session and conversation
+
+Install the [optional shortcuts](../README.md#optional-rex-shortcuts) to use the following keys.
+
+- **Cmd+N** opens a shell session. **Ctrl+Cmd+N** opens a new session with a Codex Orchestrator. Both pickers start at `~`. Select a folder to descend, **↑ Up one level** to go back, or **Show hidden folders** to browse hidden directories.
+- Select **Open session here** or **Create new folder…**. Enter a single folder name and choose **Create and open session**. An existing folder is never overwritten. Escape returns from the name prompt to the picker. A new folder starts empty. Initialize Git and make a first commit before dispatching workers.
+- **Ctrl+Cmd+O** lists Rex sessions with the current one first. The second picker shows the focused local terminal’s folder in the selected session. Check the folder before choosing a conversation. Escape cancels either picker without switching sessions.
+
+| Choice | What opens |
+| --- | --- |
+| **Open tab** | Focuses a matching running Codex terminal. |
+| **Start a new Orchestrator** | Starts a new conversation. A Git project supplies [shared context](workflows.md#project-memory). |
+| Saved conversation | Resumes the selected Codex conversation by ID in a new tab without injecting a prompt. Use the timestamp and short ID to distinguish similar titles. |
+| **Browse with Codex** | Uses the provider’s picker when the local history index is unavailable. |
+
+The picker skips archived conversations and subagents. It matches a running terminal to a saved chat when Rex reports the conversation ID. An older terminal can appear separately. If the wrong project is shown, focus a local terminal in the intended folder and open the picker again.
+
+For Claude, use **Rex: Talk to Claude** in the command palette or run `rex-flow chat claude` from the project folder. **Rex Flow: Open Project Dashboard** opens the interactive CLI board, a separate view from the live Agents split.
+
+## Show, hide and reopen Agents
+
+Rex Flow tries to open Agents to the right of a new coordinator when it can identify a visible Rex terminal in a Git checkout. An empty project folder may need Git initialization first. In an existing chat, ask “Show my agents here.” You can also focus your project terminal and press **Ctrl+Cmd+B** or choose **Rex Flow: Show Agents**. The action reuses a matching panel and restores the split after zoom. **Cmd+Shift+Enter** only toggles zoom.
+
+Press these keys **with the Agents pane focused**. Letter case matters for `r` and `R`.
+
+| Key | Action |
+| --- | --- |
+| ↑ / ↓ or `k` / `j` | Select an agent. |
+| Enter | Show a background terminal below the monitor or focus its existing pane. |
+| Esc | In output view, return to the list. In the list, hide the selected background terminal attached from this monitor. |
+| `l` or `L` | Inspect a snapshot of the selected terminal’s recent output. |
+| `r` | Refresh the monitor. |
+| `R` (Shift+R) | Request another attempt for the latest confirmed closed worker or reviewer. Resuming a reviewer requests a new review. |
+| `x` or `X` | Request termination of the selected managed background process. |
+| `h` or `H` | Toggle history, including older completions. |
+| `q` or `Q` | Close the panel and leave agents running. |
+
+In output view, any key returns to the list. For resume and stop, confirm with **Y** or **y** while the same agent is selected. Any other key cancels. To put a worker back in the background, **return focus to Agents**, select that row and press **Esc**. To show it again, select its **Background** row and press **Enter**. Press **H** first if it is archived. Closing the worker’s own pane ends its process. A **Closed** row has no live terminal to show. Use **R** for an eligible retry.
+
+### What the panel can see
+
+The panel scopes Rex Flow terminals to this project and Rex session. It also lists native Claude background sessions and Codex child threads from this checkout and known worktrees, including sessions started outside Rex. Native entries are read-only. The Claude adapter uses the restricted local agents CLI. The Codex adapter checks the local read-only thread index and bounded lifecycle records. Missing or incompatible provider metadata can limit discovery. An open conversation alone does not prove the agent is working.
+
+Rex events wake the monitor. It also checks managed state about every four seconds and native sources about every ten seconds. After five minutes, completed entries move into history. When nothing is active, the panel shows recent completions. A private per-session history stores up to 256 changes in agent metadata. A completion or an exit never counts as approval. If a provider has no status after 25 seconds, inspect its terminal for startup or permission prompts.
+
+Use `rex-flow monitor --json` or the `activity` field of `rex-flow status --json` for a snapshot. `rex-flow status --offline --json` reads saved state without contacting providers. `rex-flow agents --json` lists managed worker context for reuse and excludes native sessions and reviewer rows. A native entry has no Rex Flow branch or managed handoff. Use the original provider for controls.
+
+### Identify the exact worker
+
+> Show the original login worker in this session. Use its launch ID and leave it running.
+
+A task ID selects its **latest attempt** for `logs`, `attach`, `detach` and `stop`. After review, that can be the reviewer. Use a specific launch ID or block ID from `status --json` to select the worker. Use `design:critic` for a council member. Terminal output can contain secrets. The panel displays it on demand and excludes it from activity history.
+
+```sh
+rex-flow status --json
+rex-flow logs LAUNCH_ID
+rex-flow attach LAUNCH_ID --anchor "$REX_BLOCK"
+rex-flow detach LAUNCH_ID --anchor "$REX_BLOCK"
+```
+
+Replace `LAUNCH_ID` with the actual ID. Run the last two commands from the same visible coordinating pane. Use `monitor --beside BLOCK` to open the monitor beside a specific pane. Only an explicit `stop TARGET --confirm LAUNCH_ID` stops a managed background process through the CLI.
+
+## Capacity and queued work
+
+Rex Flow defaults to four active managed attempts per project. Set `REX_FLOW_MAX_ACTIVE` to an integer from 1 to 128 in the launching environment to change the limit. A slot tracks activity across managed attempts, including council members. Counting visible tabs gives the wrong answer.
+
+- Starting, working, blocked and uncertain attempts hold capacity. A newly launched worker reporting idle has a 15-second startup grace period.
+- A live provider needs a single quiet status of its own and quiet children to release a slot. A working, blocked, failed or unknown child keeps it occupied. When the provider exits but its terminal remains open, the launcher still checks surviving children.
+- An [unconfirmed follow-up](reviews.md#unconfirmed-delivery) holds a reservation even if its pane disappears. Native sessions are outside the managed limit.
+- Ask “Which tasks can run now? Start the next ready wave.” The coordinator uses `run` for queued work and `council continue ID` for missing council reports. The monitor never dispatches a wave on its own.
+
+For `spawn`, `parallel`, `run`, `resume`, `review`, `handoff` and `council start` or `continue`, use `--background` to request a detached terminal or `--tab` for a visible tab. Queued work retains its placement. A follow-up targets an existing worker.
+
+## Agent permissions
+
+By default, Rex Flow uses each provider's configured permissions. Coordinators, workers, reviewers, council members and handoffs all read the local file `~/.config/rex/flow-permissions` at launch. Setup leaves this file alone. Use `rex-flow doctor` to check the current mode.
+
+The optional value `bypass` passes `--dangerously-skip-permissions` to Claude Code and `--dangerously-bypass-approvals-and-sandbox` to Codex. This allows agents to run commands without the usual approval prompts and disables the Codex sandbox. Use only in an independently isolated environment. Set the file to `default` or remove it to restore provider settings for future launches. Running tabs keep their existing permissions.
+
+If an agent still asks for approval, check the affected conversation. In Codex, use `/permissions` to see or change the current preset. Rex Flow's `status --offline --json` reports `configured_permissions` for future launches and `requested_permissions` for recorded attempts. Older attempts may lack this field. Provider and host policies determine the effective permissions.
+
+Both CLIs can ask whether you trust a new repository before a session starts. This is separate from command approval. In bypass mode, Rex Flow sends the absolute paths for reports in the brief and omits the extra directory that would trigger a separate Claude Code trust prompt for every notes folder.
+
+## Troubleshooting
+
+| Symptom | Check first |
+| --- | --- |
+| Agents will not reopen | Focus a local project terminal, verify Git recognizes the folder and retry **Ctrl+Cmd+B**. A different pane already named Agents needs inspection. |
+| An agent seems missing | Check the selected project and Rex session, toggle history and inspect `status --json`. Check native provider discovery warnings. |
+| The launcher cannot find the session | Run `rex-flow doctor` in the original project terminal. A reachable server can still have an unresolved target. |
+| The Rex socket is unavailable | Use `status --offline --json` and `show ID` for saved records. Live terminal state is unknown. |
+| A review or follow-up is blocked | Read the named attempt and reason. Follow the [review recovery steps](reviews.md#when-a-review-cannot-start). |
+| A new chat forgot earlier work | Check the folder, then read `memory show --coordinator`. See [memory recovery](workflows.md#recover-a-missing-memory-checkout). |
+
+Some agent shells lose the terminal's environment. Rex Flow checks `REX_BLOCK`, `REX_SESSION` and the location reported by Rex first. Without a location, it looks for a single session named after the Git root with a local Codex or Claude process running in that exact directory. It checks process metadata without reading terminal contents. If zero or multiple sessions match, dispatch stops and `doctor` reports an unresolved target. An explicit target that no longer exists also stops dispatch.
+
+A detached launch has a persisted unique label and an idempotency key. After a timeout the launcher checks the session for a matching block. If the outcome remains uncertain, inspect all terminals including detached blocks before using `--checked`. A checked retry preserves a known resume ID or retries the original fork if its source still matches. Use `--fresh` to continue from notes instead.
+
+A background process records its exit status without waiting for input. A visible Codex tab waits for Return on failure. The coordinator can also see the exit code in task or council status. After an ordinary worker crash, the coordinator can resume an identifiable conversation. A nonzero exit on a fork or resume falls back to notes on the next attempt to avoid repeatedly reopening a failing session. Codex receives report paths in the brief and may ask for permission to write notes outside the checkout when using provider defaults.
+
+[Back to Rex Flow](../README.md)

@@ -110,12 +110,13 @@ class FlowTest(unittest.TestCase):
         self.folders[key] = args[args.index("-c") + 1]
         command = args[args.index("--") + 1:]
         self.commands[key] = command
-        if command[0] == "/bin/zsh":
-            self.assertIn("--shell=none", args)
-            self.assertEqual(command[1:4], ("-ic", flow.CODEX_TAB, "rex-flow"))
+        self.assertIn("--shell=none", args)
+        self.assertEqual(command[:2], (flow.runtime.shell_path(), "-ic"))
+        if command[2] == flow.CODEX_TAB:
             command = command[5:]
         else:
-            self.assertIn("--interactive", args)
+            self.assertEqual(command[2:4], ('exec "$@"', "rex-flow"))
+            command = command[4:]
         self.tabs[key] = command
         return json.dumps({"block_ids": [key], "window_id": "tab-" + key})
 
@@ -192,6 +193,16 @@ class FlowTest(unittest.TestCase):
                 return "{}"
             raise AssertionError(args)
         return respond
+
+    def test_doctor_finishes_other_checks_before_rejecting_an_invalid_shell(self):
+        out, err = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, {"REX_FLOW_SHELL": "/bin/fish"}), \
+                patch.object(sys, "argv", ["rex-flow", "doctor"]), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(flow.main(), 1)
+        for field in ("codex", "claude", "Rex:", "Session: original-pane", "Project:"):
+            self.assertIn(field, out.getvalue())
+        self.assertIn("REX_FLOW_SHELL", err.getvalue())
 
     def test_missing_rex_environment_finds_only_the_matching_agent_session(self):
         other = self.base / "other" / self.repo.name
@@ -969,7 +980,6 @@ class FlowTest(unittest.TestCase):
             self.assertEqual(argv[-2], "--")
             self.assertTrue(argv[-1])
 
-    @unittest.skipUnless(Path("/bin/zsh").exists(), "Rex on macOS runs zsh")
     def test_codex_tab_passes_literal_brief_and_waits_only_on_failure(self):
         tools = self.base / "local tools"
         tools.mkdir()
@@ -980,19 +990,24 @@ class FlowTest(unittest.TestCase):
         for path in (codex, node):
             path.chmod(0o700)
         brief = "Rex worker · sample\nUse $poteto-mode. $(touch injected) 'quoted'"
-        with patch.object(flow.shutil, "which", return_value=str(codex)):
-            launch = flow.open_tab("original-pane", self.repo, "test", "codex", brief, self.base)
-        command = self.commands["pane-0"]
-        self.assertNotIn("--add-dir", command)
-        for code in (0, 17):
-            env = dict(PATH="/usr/bin:/bin", HOME=str(self.base), ZDOTDIR=str(self.base),
-                       TEST_EXIT=str(code), LANG="en_US.UTF-8")
-            result = subprocess.run(command, env=env, input="\n", text=True, capture_output=True, timeout=5)
-            self.assertEqual(result.returncode, code, result.stderr)
-            self.assertEqual(result.stdout, "--\n" + brief + "\n")
-            self.assertFalse((self.repo / "injected").exists())
-            self.assertEqual("Press Return" in result.stderr, code != 0)
-            self.assertEqual(flow.exit_code(launch), code or None)
+        for shell in ("/bin/bash", "/bin/zsh"):
+            if not Path(shell).is_file():
+                continue
+            with self.subTest(shell=shell), patch.dict(os.environ, {"REX_FLOW_SHELL":shell}), \
+                 patch.object(flow.shutil, "which", return_value=str(codex)):
+                launch = flow.open_tab("original-pane", self.repo, "test", "codex", brief, self.base)
+                command = self.commands[launch["block"]]
+                self.assertEqual(command[0], shell)
+                self.assertNotIn("--add-dir", command)
+                for code in (0, 17):
+                    env = dict(PATH="/usr/bin:/bin", HOME=str(self.base), ZDOTDIR=str(self.base),
+                               TEST_EXIT=str(code), LANG="en_US.UTF-8")
+                    result = subprocess.run(command, env=env, input="\n", text=True, capture_output=True, timeout=5)
+                    self.assertEqual(result.returncode, code, result.stderr)
+                    self.assertEqual(result.stdout, "--\n" + brief + "\n")
+                    self.assertFalse((self.repo / "injected").exists())
+                    self.assertEqual("Press Return" in result.stderr, code != 0)
+                    self.assertEqual(flow.exit_code(launch), code or None)
 
     def test_status_distinguishes_a_failed_codex_process_from_an_open_tab(self):
         self.cli("spawn", "worker", "codex", "Check behavior")

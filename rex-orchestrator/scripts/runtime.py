@@ -2,6 +2,7 @@
 
 import json
 import os
+import pwd
 import subprocess
 import time
 from pathlib import Path
@@ -10,21 +11,43 @@ from uuid import uuid4
 import checks
 from project_memory import local_file
 
-# No read after failure: nobody may be looking at this terminal.
+# Both shells read their interactive startup file before this code runs.
+# The provider, its arguments and the expected checkout are positional data.
 BACKGROUND = r'''
 status_file=$1
 work=$2
 shift 2
-if [[ -x "${1:h}/node" ]]; then export PATH="${1:h}:$PATH"; fi
-if [[ "${PWD:A}" != "${work:A}" ]]; then
+if [[ -x "${1%/*}/node" ]]; then export PATH="${1%/*}:$PATH"; fi
+if [[ ! . -ef "$work" ]]; then
     code=125
 else
-    "$@"
-    code=$?
+    code=0
+    "$@" || code=$?
 fi
-(setopt noclobber; umask 077; printf '%d\n' "$code" > "$status_file")
+(set -C; umask 077; printf '%d\n' "$code" > "$status_file") || :
 exit "$code"
 '''
+
+
+def shell_path():
+    """Pick an interactive Bash or Zsh executable, never a shell command string."""
+    override = os.environ.get("REX_FLOW_SHELL")
+    shell = override or os.environ.get("SHELL") or pwd.getpwuid(os.getuid()).pw_shell
+    if shell in ("bash", "zsh"):
+        shell = "/bin/" + shell
+    path = Path(shell)
+    if path.is_absolute() and path.name in ("bash", "zsh") and path.is_file() and os.access(path, os.X_OK):
+        return str(path)
+    if override:
+        raise ValueError("Set REX_FLOW_SHELL to bash, zsh or the absolute path to either executable.")
+    for candidate in ("/bin/zsh", "/bin/bash"):
+        if os.access(candidate, os.X_OK):
+            return candidate
+    raise ValueError("Rex Flow requires Bash or Zsh. Set REX_FLOW_SHELL to its absolute path.")
+
+
+def interactive(*argv, script='exec "$@"'):
+    return [shell_path(), "-ic", script, "rex-flow", *argv]
 
 
 def foreground(info):
@@ -86,9 +109,8 @@ def prepare(run, session, name, role, mode, notes):
 def create(rex, run, argv):
     request = dict(flavor="com.superlogical.terminal.shell", label=run["label"],
                    idempotency_key=run["launch_id"],
-                   options=dict(shell="none", cwd=run["cwd"], size=dict(columns=112, rows=32),
-                                command=["/bin/zsh", "-ic", BACKGROUND, "rex-flow",
-                                         run["exit_file"], run["cwd"], *argv]))
+                   options=dict(shell="none", login=False, cwd=run["cwd"], size=dict(columns=112, rows=32),
+                                command=interactive(run["exit_file"], run["cwd"], *argv, script=BACKGROUND)))
     result = api(rex, run["rex_session"], "session.new_block", **request)
     if not isinstance(result, dict) or not isinstance(result.get("block_id"), str) or not result["block_id"]:
         raise ValueError("Missing block ID. Inspect the launch before retrying.")

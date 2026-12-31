@@ -78,11 +78,14 @@ class ConversationPickerTest(unittest.TestCase):
 
     def test_open_exact_selected_conversation_or_start_new(self):
         for selection in (self.chat, "new"):
-            self.select(selection)
+            with patch.dict(os.environ, {"REX_FLOW_SHELL": "/bin/bash"}):
+                self.select(selection)
             call = self.calls.pop()
             self.assertEqual(call[:-1], ("api", "call", "-s", self.session, "session.new_window"))
             options = call[-1]["layout"]["block"]["options"]
             self.assertEqual(options["cwd"], str(self.project))
+            self.assertIs(options["login"], False)
+            self.assertEqual(options["command"][:3], ["/bin/bash", "-ic", 'exec "$@"'])
             self.assertEqual(options["command"][5:], ["chat", "codex"] +
                              (["--resume", self.chat] if selection == self.chat else []))
 

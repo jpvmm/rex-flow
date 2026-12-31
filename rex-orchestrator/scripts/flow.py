@@ -41,12 +41,14 @@ BYPASS_FLAGS = {
 CODEX_TAB = r'''
 exit_file=$1
 shift
-if [[ -x "${1:h}/node" ]]; then export PATH="${1:h}:$PATH"; fi
+if [[ -x "${1%/*}/node" ]]; then export PATH="${1%/*}:$PATH"; fi
 "$@" && exit 0
 code=$?
-if [[ -n "$exit_file" ]]; then (setopt noclobber; printf '%d\n' "$code" > "$exit_file"); fi
+if [[ -n "$exit_file" ]]; then
+    (set -C; umask 077; printf '%d\n' "$code" > "$exit_file") || :
+fi
 printf '\nRex Flow: Codex exited with code %d. Press Return to close this tab.\n' "$code" >&2
-read -r reply
+read -r reply || :
 exit "$code"
 '''
 PSTACK = "@mbokinala/pstack@0.2.2"
@@ -275,6 +277,7 @@ def doctor():
             print("Session target unresolved:", exc)
         except (Error, OSError, subprocess.TimeoutExpired) as exc:
             print(label + " unavailable:", exc)
+    print("Interactive shell:", runtime.shell_path())
 
 
 def permission_mode():
@@ -339,9 +342,9 @@ def open_monitor(root, anchor):
                 return block
             raise Error("A different Agents pane is already present. Inspect it before adding another.")
     result = rex("split", "-s", session, "-b", anchor, "--split=right", "--ratio", "33",
-                 "--label", "Agents", "--focus=false", "-c", str(root), "--interactive",
-                 "--env", "LANG=en_US.UTF-8", "--json", "--", sys.executable, "-B",
-                 str(Path(__file__).resolve()), "monitor")
+                 "--label", "Agents", "--focus=false", "-c", str(root), "--shell=none",
+                 "--env", "LANG=en_US.UTF-8", "--json", "--",
+                 *runtime.interactive(sys.executable, "-B", str(Path(__file__).resolve()), "monitor"))
     return json.loads(result)["block_ids"][0]
 
 
@@ -381,14 +384,14 @@ def chat(agent, resume=None):
 
 def open_tab(session, cwd, label, agent, brief, notes=None, options=()):
     argv, mode = agent_command(agent, brief, notes, options)
-    shell = "--interactive"
     exit_file = ""
     if agent == "codex":
-        shell = "--shell=none"
         if notes:
             exit_file = str(notes / f".codex-exit-{time.time_ns()}")
-        argv = ["/bin/zsh", "-ic", CODEX_TAB, "rex-flow", exit_file, *argv]
-    raw = rex("window", "new", "-s", session, label, "-c", str(cwd), shell,
+        argv = runtime.interactive(exit_file, *argv, script=CODEX_TAB)
+    else:
+        argv = runtime.interactive(*argv)
+    raw = rex("window", "new", "-s", session, label, "-c", str(cwd), "--shell=none",
               "--focus=false", "--json", "--", *argv)
     result = json.loads(raw)
     if not result.get("block_ids") or not result.get("window_id"):
@@ -614,6 +617,7 @@ class Project:
             self.save()
 
     def prepare_launch(self):
+        runtime.shell_path()  # Reject a bad override before recording a launch attempt.
         # A previously registered task checkout may differ from the notebook owner.
         target = self.data.get("root")
         if target and Path(target) != self.main_checkout:
@@ -1712,6 +1716,7 @@ def parser():
     install = sub.add_parser("setup", help="Link the launcher and skills without overwriting existing files")
     install.add_argument("--with-pstack", action="store_true", help="Also install the independent pstack port globally")
     sub.add_parser("doctor", help="Check the current terminal, providers and skills")
+    sub.add_parser("shell", help="Print the Bash or Zsh executable used for new Rex Flow terminals")
     delegation.arguments(sub.add_parser("decide", help="Choose a strategy without launching agents"), HOSTS)
     sub.add_parser("refresh", help="Read the installed coordinator and shortcut instructions").add_argument(
         "--since", metavar="REVISION", help="Skip unchanged instructions already loaded in this conversation")
@@ -1819,6 +1824,8 @@ def execute(args):
         return setup(args)
     if args.action == "doctor":
         return doctor()
+    if args.action == "shell":
+        return print(runtime.shell_path())
     if args.action == "refresh":
         return refresh(args.since)
     if args.action == "chat":

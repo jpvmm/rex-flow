@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -46,10 +47,9 @@ class BackgroundTests(unittest.TestCase):
         runtime.create(self.rex, self.run_info, argv)
         method, request = self.calls[0]
         self.assertEqual(method, "session.new_block")
+        self.assertIs(request["options"]["login"], False)
         self.assertEqual(self.run_info["launch_id"], request["idempotency_key"])
         self.assertNotIn("window", self.run_info)
-        if not Path("/bin/zsh").exists():
-            return
         result = subprocess.run(request["options"]["command"], cwd=self.home,
                                 env={"HOME": str(self.home), "ZDOTDIR": str(self.home), "PATH": "/usr/bin:/bin"},
                                 stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=4)
@@ -60,13 +60,85 @@ class BackgroundTests(unittest.TestCase):
         self.assertEqual(Path(self.run_info["exit_file"]).stat().st_mode & 0o077, 0)
 
     def test_wrong_directory_never_executes(self):
-        if not Path("/bin/zsh").exists():
-            self.skipTest("requires zsh")
         runtime.create(self.rex, self.run_info, ["/usr/bin/touch", str(self.home/"wrong")])
         cmd = self.calls[0][1]["options"]["command"]
-        result = subprocess.run(cmd, cwd=self.home.parent, env={"HOME":str(self.home)}, timeout=3)
+        result = subprocess.run(cmd, cwd=self.home.parent, env={"HOME":str(self.home)},
+                                capture_output=True, stdin=subprocess.DEVNULL, timeout=3)
         self.assertEqual(result.returncode, 125)
+        self.assertEqual(runtime.exit_status(self.run_info), 125)
         self.assertFalse((self.home/"wrong").exists())
+
+    def test_shell_choice_and_override(self):
+        with patch.dict(os.environ, {"SHELL":"/bin/bash", "REX_FLOW_SHELL":""}):
+            self.assertEqual(runtime.shell_path(), "/bin/bash")
+            os.environ["SHELL"] = "/bin/zsh"
+            os.environ["REX_FLOW_SHELL"] = "bash"
+            self.assertEqual(runtime.shell_path(), "/bin/bash")
+            custom = self.home / "custom bin" / "bash"
+            custom.parent.mkdir()
+            custom.symlink_to("/bin/bash")
+            os.environ["REX_FLOW_SHELL"] = str(custom)
+            self.assertEqual(runtime.shell_path(), str(custom))
+            for bad in ("./bash", "/bin/sh", "/bin/bash -i", "/missing/bash"):
+                os.environ["REX_FLOW_SHELL"] = bad
+                with self.assertRaisesRegex(ValueError, "REX_FLOW_SHELL"):
+                    runtime.shell_path()
+            os.environ["REX_FLOW_SHELL"] = ""
+            os.environ["SHELL"] = "/bin/fish"
+            self.assertEqual(runtime.shell_path(), "/bin/zsh" if Path("/bin/zsh").is_file() else "/bin/bash")
+            del os.environ["SHELL"]
+            with patch.object(runtime.pwd, "getpwuid", return_value=Mock(pw_shell="/bin/bash")):
+                self.assertEqual(runtime.shell_path(), "/bin/bash")
+
+    def test_interactive_shell_reads_its_own_rc_and_preserves_arguments(self):
+        shells = (("/bin/bash", ".bashrc"), ("/bin/zsh", ".zshrc"))
+        for _, rc in shells:
+            (self.home / rc).write_text(f'export RC_NAME={rc}\n')
+        for shell, rc in shells:
+            if not Path(shell).is_file():
+                continue
+            env = dict(SHELL=shell, HOME=str(self.home), ZDOTDIR=str(self.home), PATH="/usr/bin:/bin")
+            with self.subTest(shell=shell), patch.dict(os.environ, env, clear=True):
+                payload = "a b 'quoted'\n$(touch unexpected)"
+                cmd = runtime.interactive("/bin/sh", "-c", 'printf "%s:%s" "$RC_NAME" "$1"', "test", payload)
+                output = subprocess.run(cmd, cwd=self.home, input="", capture_output=True,
+                                        text=True, timeout=5, check=True)
+                self.assertEqual(output.stdout, rc + ":" + payload)
+                self.assertFalse((self.home / "unexpected").exists())
+
+    def test_background_bash_keeps_exit_file_private_and_never_overwrites(self):
+        (self.home / ".bashrc").write_text("set -e\n")
+        with patch.dict(os.environ, {"REX_FLOW_SHELL":"bash"}):
+            runtime.create(self.rex, self.run_info, ["/bin/sh", "-c", "exit 27"])
+        cmd = self.calls[0][1]["options"]["command"]
+        self.assertEqual(cmd[0], "/bin/bash")
+        path = Path(self.run_info["exit_file"])
+        for code in (27, 41):
+            cmd[-1] = f"exit {code}"
+            result = subprocess.run(cmd, cwd=self.home, env={"HOME":str(self.home), "PATH":"/bin:/usr/bin"},
+                                    capture_output=True, stdin=subprocess.DEVNULL, timeout=5)
+            self.assertEqual(result.returncode, code, result.stderr)
+            self.assertEqual(path.stat().st_mode & 0o077, 0)
+            self.assertEqual(runtime.exit_status(self.run_info), 27)
+
+    def test_folder_picker_with_empty_hidden_and_literal_names(self):
+        lua = (Path(__file__).resolve().parents[1] / "rex-flow.lua").read_text()
+        script = re.search(r'"/bin/sh", "-c", \[\[(.*?)\]\],\s*"rex-folders"', lua, re.S).group(1)
+
+        def names(mode):
+            output = subprocess.check_output(["/bin/sh", "-c", script, "rex-folders",
+                                              str(self.home) + "/", mode], timeout=5)
+            return [Path(os.fsdecode(path)).name for path in output.split(b"\0") if path]
+
+        self.assertEqual(names("show"), [])
+        visible = ["project name", "a\nb", "it's [ok]*", "$(touch unexpected)"]
+        hidden = [".private", "..hidden"]
+        for name in visible + hidden:
+            (self.home / name).mkdir()
+        (self.home / "link").symlink_to(self.home / visible[0])
+        (self.home / "file").touch()
+        self.assertCountEqual(names("hide"), visible + ["link"])
+        self.assertCountEqual(names("show"), visible + hidden + ["link"])
 
     def test_reconcile_by_unique_label_never_relaunches(self):
         self.run_info.pop("block")
@@ -156,6 +228,8 @@ class BackgroundTests(unittest.TestCase):
         split = rex.call_args.args
         self.assertEqual(split[split.index("-b")+1], "block:test")
         self.assertEqual(split[split.index("-c")+1], str(self.home))
+        self.assertIn("--shell=none", split)
+        self.assertEqual(split[split.index("--")+1], runtime.shell_path())
 
     def test_login_never_guesses_between_processes_or_folders(self):
         login = dict(path="/usr/bin/login", pid=108, name="login")

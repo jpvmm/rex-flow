@@ -148,7 +148,7 @@ def pick(rex, session, selection, directory, launcher, errors):
             label = "Codex · " + selection
     # Use a separate session-scoped request. The Lua action still belongs to the original session.
     layout = {"block": {"flavor": "com.superlogical.terminal.shell", "label": label, "options": {
-        "shell": "none", "cwd": str(cwd),
-        "command": ["/bin/zsh", "-ic", 'exec "$@"', "rex-coordinator", *command],
+        "shell": "none", "login": False, "cwd": str(cwd),
+        "command": runtime.interactive(*command),
     }}}
     runtime.api(rex, session, "session.new_window", window_label="Rex · codex", layout=layout, focus=True)

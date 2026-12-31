@@ -17,15 +17,23 @@ local function open_tab(name, layout)
   if err ~= nil then error(err, 0) end
 end
 
--- Rex Flow: start a conversation in the focused pane's project.
-local function coordinator_command(agent)
-  return {
-    "zsh", "-ic", [[ exec "$HOME/.local/bin/rex-flow" chat "$1" ]], "rex-coordinator", agent,
-  }
+-- Use the same interactive shell for shortcuts, restored chats and workers.
+local function flow_terminal(cwd, script, ...)
+  local launcher = os.getenv("HOME") .. "/.local/bin/rex-flow"
+  local result, err = rex.exec{ launcher, "shell" }
+  if not result then error(err, 0) end
+  if not result.ok then error(result.stderr, 0) end
+  local shell = result.stdout:gsub("\n$", "")
+  local command = { shell, "-ic", script, "rex-flow", launcher, ... }
+  return rex.layout.block{ flavor = shell_flavor, options = { shell = "none", login = false, command = command, cwd = cwd } }
+end
+
+local function coordinator_terminal(cwd, agent)
+  return flow_terminal(cwd, [[ exec "$@" ]], "chat", agent)
 end
 
 local function coordinator_tab(ctx, agent)
-  open_tab("Rex · " .. agent, terminal(focused_cwd(ctx), coordinator_command(agent)))
+  open_tab("Rex · " .. agent, coordinator_terminal(focused_cwd(ctx), agent))
 end
 
 local function codex_choices(...)
@@ -139,10 +147,16 @@ local function pick_session_folder(title)
   while true do
     -- Pass the path as data. NUL separators preserve whitespace in folder names.
     local listing, err = rex.exec{
-      "/bin/zsh", "-f", "-c", [[
+      "/bin/sh", "-c", [[
         [ -d "$1" ] && [ -r "$1" ] && [ -x "$1" ] || exit 3
-        if [ "$2" = show ]; then setopt GLOB_DOTS; fi
-        for dir in "$1"*(N-/); do printf "%s\0" "$dir"; done
+        if [ "$2" = show ]; then
+          set -- "$1"* "$1".[!.]* "$1"..?*
+        else
+          set -- "$1"*
+        fi
+        for dir do
+          if [ -d "$dir" ]; then printf "%s\0" "$dir"; fi
+        done
       ]],
       "rex-folders", current == "/" and "/" or current .. "/", hidden and "show" or "hide",
     }
@@ -187,11 +201,11 @@ end
 local function new_folder_session(with_codex)
   local dir = pick_session_folder(with_codex and "New Codex session" or "New terminal session")
   if not dir then return end
-  local command = with_codex and coordinator_command("codex") or nil
+  local layout = with_codex and coordinator_terminal(dir, "codex") or terminal(dir)
   local name = folder_name(dir)
   local session, err = rex.call("session.create", {
     label = #name <= 128 and name or nil,
-    initial_windows = { { layout = terminal(dir, command) } },
+    initial_windows = { { layout = layout } },
   })
   if not session then error(err, 0) end
   rex.client.queue("session.select", { session_id = session.session_id })
@@ -215,8 +229,8 @@ rex.action{
   name = "rex_flow_board",
   title = "Rex Flow: Open Project Dashboard",
   run = function(ctx, args)
-    open_tab("Rex Flow", terminal(focused_cwd(ctx), {
-      "zsh", "-ic", [[ "$HOME/.local/bin/rex-flow" board || { print "Open Rex Flow from a Git project. Press Return to close."; read -r; } ]],
-    }))
+    open_tab("Rex Flow", flow_terminal(focused_cwd(ctx), [[
+      "$@" || { printf '%s\n' 'Open Rex Flow from a Git project. Press Return to close.'; read -r reply; }
+    ]], "board"))
   end,
 }
