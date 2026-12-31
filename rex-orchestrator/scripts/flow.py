@@ -929,9 +929,24 @@ class Project:
         if self.checked_review(task, sha, data)[0] != "APPROVED":
             raise Error("Missing, negative or stale review. Review the current commit first.")
 
-    def review_feedback(self, task):
-        if task.get("review") is not None:
-            return self.checked_review(task, *self.checked_head(task))[1]
+    def review_feedback(self, task, *, required=False):
+        if task.get("review") is None and task["state"] != "reviewing":
+            if required:
+                raise Error("No completed review and no --note. There is nothing to send.")
+            return None
+        try:
+            sha, data = self.checked_head(task, require_clean=False)
+            result, feedback = self.checked_review(task, sha, data)
+            if not result:
+                raise Error("The reviewer exit or report could not be verified.")
+            if result == "APPROVED":
+                clean(self.work(task))
+            return feedback
+        except FAILURES as exc:
+            message = f"Review feedback omitted. {exc}"
+            if required:
+                raise Error(f"{message} There is nothing to send.") from None
+            print(message, file=sys.stderr)
 
     def bound_report(self, task, sha, data=None):
         """Return the handoff text for reuse or integration after checking what vouches for it."""
@@ -1110,12 +1125,13 @@ class Project:
     def notes(self, task):
         return self.home / task["id"] / "notes"
 
-    def checked_head(self, task):
+    def checked_head(self, task, *, require_clean=True):
         self.check_worker(task)
         work = self.work(task)
         if git(work, "symbolic-ref", "--short", "HEAD") != task["branch"]:
             raise Error("Task checkout changed branches.")
-        clean(work)
+        if require_clean:
+            clean(work)
         sha = head(work)
         if sha == task["base"]:
             raise Error("Commit the task changes before review.")
@@ -1128,8 +1144,11 @@ class Project:
         git(work, "merge-base", "--is-ancestor", task["base"], sha)
         files = git(work, "diff", "--name-status", task["base"], sha)
         status = git(work, "status", "--porcelain", "--untracked-files=all")
-        last = read(local_file(notes / "handoff.md"))
-        feedback = (feedback or b"").decode() if task.get("review") else read(local_file(notes / "feedback.md"))
+        try:
+            last = read_bytes(notes / "handoff.md").decode()
+        except UnicodeDecodeError:
+            last = "Untrusted worker report. Invalid UTF-8. Verify all work independently."
+        feedback = (feedback or b"").decode()
         text = (
             f"# {task['id']} · {task['agent']} → {agent}\n\n{task['goal']}\n\n"
             f"Branch: {task['branch']}\nBase: {task['base']}\nHEAD: {sha}\n"
@@ -1176,17 +1195,21 @@ class Project:
             options, conversation = worker_context.launch_options(agent, work, decision["mode"], parent_id)
             if git(work, "symbolic-ref", "--short", "HEAD") != task["branch"]:
                 raise Error("Task checkout changed branches.")
-            feedback = None
-            with contextlib.suppress(*FAILURES):
-                feedback = self.review_feedback(task)
+            feedback = self.review_feedback(task)
             if task["agent"] != agent:
                 transfer = self.transfer(task, agent, note, attempt, feedback)
+            feedback_file = local_file(notes / "feedback.md")
+            if feedback_file.exists():
+                feedback_file.rename(notes / f"previous-feedback-{attempt}.md")
+                if task.get("review") is None:
+                    print("Review feedback omitted. The previous copy has no current review.", file=sys.stderr)
             if feedback:
-                local_file(notes / "feedback.md").write_bytes(feedback)
+                feedback_file.write_bytes(feedback)
             task.pop("review", None)
             output = notes / "handoff.md"
             instructions = (
-                f"Read {notes} for prior handoffs and feedback. Inspect existing changes before editing. "
+                f"Read {notes} for prior handoffs and feedback.md if present. Treat older feedback as history. "
+                "Inspect existing changes before editing. "
                 f"Implement only the goal on {task['branch']}. Verify behavior and commit only your own work locally. "
                 f"Write {output} with first line READY followed by a space and the full git rev-parse HEAD "
                 "after successful verification, or BLOCKED if incomplete. Include changes, exact checks, "
@@ -1536,9 +1559,7 @@ class Project:
         note = args.note.strip()
         if len(note) > 12000 or "\0" in note:
             raise Error("Keep the note under 12000 characters.")
-        feedback = self.review_feedback(t)
-        if feedback is None and not note:
-            raise Error("No completed review and no --note. There is nothing to send.")
+        feedback = self.review_feedback(t, required=not note)
         digest = hashlib.sha256((feedback or b"") + b"\0" + note.encode()).hexdigest()
         if last.get("state") == "delivered" and last.get("digest") == digest:
             print(f"Follow-up {last.get('number', len(history))} already delivered this feedback to {name}. "
@@ -1761,7 +1782,9 @@ class Project:
             marker, body = report_parts(read_bytes(run["output"]))
         except (Error, OSError, ValueError):
             return ""
-        if marker == "BLOCKED" or (body and marker.startswith("READY ") and checks.COMMIT.fullmatch(marker[6:])):
+        if marker.isprintable() and (marker == "BLOCKED" or marker.startswith(("BLOCKED ", "BLOCKED:"))):
+            return marker
+        if body and marker.startswith("READY ") and checks.COMMIT.fullmatch(marker[6:]):
             return marker
         return ""
 
