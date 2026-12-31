@@ -1530,7 +1530,7 @@ class Project:
         git(self.root, "merge-base", "--is-ancestor", t["base"], "HEAD")
         digest = legacy_hash(evidence)
         self.memory.check_merge(git, t["base"], sha)
-        git(self.root, "merge-tree", "--write-tree", "--quiet", "HEAD", sha)
+        git(self.root, "merge-tree", "--write-tree", "HEAD", sha)
         git(self.root, "merge", "--no-edit", sha)
         git(self.root, "merge-base", "--is-ancestor", sha, "HEAD")
         t.update(state="merged", merged=sha, handoff_hash=digest,
