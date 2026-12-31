@@ -1929,6 +1929,74 @@ sys.exit(int(os.environ['STUB_EXIT']))
     def agent_row(self, name):
         return next(r for r in json.loads(self.cli("agents", "--json"))["agents"] if r["task"] == name)
 
+    def test_status_isolates_invalid_reports(self):
+        sha, report = self.reviewed("api", "APPROVED")
+        self.cli("spawn", "other", "claude", "Check")
+        handoff = Path(flow.Project().task("other")["attempts"][0]["output"])
+        for flags in ((), ("--offline",)):
+            handoff.write_text("BLOCKED\nWaiting for input.")
+            for body in (b"checked\xff", b" \n", b""):
+                with self.subTest(flags=flags, body=body):
+                    report.write_bytes(f"APPROVED {sha}\n".encode() + body)
+                    rows = json.loads(self.cli("status", "--json", *flags))["tasks"]
+                    self.assertEqual([r["evidence"] for r in rows], ["", "BLOCKED"])
+            report.write_text(f"APPROVED {sha}\nVerified.")
+            handoff.write_bytes(b"READY " + sha.encode() + b"\n\xff")
+            rows = json.loads(self.cli("status", "--json", *flags))["tasks"]
+            self.assertEqual([r["evidence"] for r in rows], [f"APPROVED {sha}", ""])
+
+    def test_failed_attempt_cannot_vouch_for_review(self):
+        sha, _ = self.reviewed("api", "APPROVED")
+        project = flow.Project()
+        task = project.task("api")
+        data = project.handoff_bytes(task, sha)
+        self.tabs.pop(task["attempts"][-1]["block"])
+        self.assertIn("APPROVED", self.cli("review", "api"))
+        for run in task["attempts"]:
+            for value in (b"1\n", b"bad", b"\xff"):
+                with self.subTest(role=run["role"], value=value):
+                    receipt = Path(run["exit_file"])
+                    receipt.write_bytes(value)
+                    with self.assertRaises(flow.Error):
+                        project.check_approval(task, sha, data)
+                    self.assertFalse(self.agent_row("api")["available"])
+                    with self.assertRaises(flow.Error):
+                        self.cli("merge", "api")
+                    with self.assertRaises(flow.Error):
+                        self.cli("followup", "api")
+                receipt.unlink()
+        self.assertFalse(self.typed)
+        Path(task["attempts"][-1]["exit_file"]).write_text("1\n")
+        self.cli("review", "api")
+        self.assertEqual(len(flow.Project().task("api")["attempts"]), 3)
+
+    def test_changes_feedback_requires_the_reviewed_handoff_and_worker(self):
+        _, report = self.reviewed("api", "CHANGES")
+        project = flow.Project()
+        task = project.task("api")
+        handoff = project.notes(task) / "handoff.md"
+        copy = report.with_name("handoff.md")
+        original = copy.read_bytes()
+        self.assertIn("CHANGES", self.cli("review", "api"))
+        for path in (copy, handoff):
+            path.write_bytes(original + b"Edited.")
+            with self.assertRaises(flow.Error):
+                self.cli("followup", "api")
+            path.write_bytes(original)
+        task["attempts"][0]["agent"] = "claude"
+        project.save()
+        with self.assertRaises(flow.Error):
+            self.cli("review", "api")
+        self.assertFalse(self.typed)
+        task["attempts"][0]["agent"] = "codex"
+        project.save()
+        Path(task["attempts"][-1]["exit_file"]).write_text("1\n")
+        self.tabs.clear()
+        self.cli("handoff", "api")
+        transfer = Path(flow.Project().task("api")["attempts"][-1]["handoff"])
+        self.assertIn("## Review feedback\n(none)", transfer.read_text())
+        self.assertFalse((handoff.parent / "feedback.md").exists())
+
     def rewrite_on_recheck(self, sha, *, dispatch=False):
         original = flow.Project.checked_head
         checked = False
