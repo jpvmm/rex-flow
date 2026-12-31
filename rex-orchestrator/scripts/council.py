@@ -38,10 +38,10 @@ def report(record, role):
         return ""
     if not runtime.report_ready(run):
         return ""
-    path = local_file(Path(run["output"]))
-    if not path.exists():
+    try:
+        marker, _, body = local_file(Path(run["output"])).read_text(encoding="utf-8").partition("\n")
+    except (OSError, UnicodeDecodeError):
         return ""
-    marker, _, body = path.read_text().partition("\n")
     return body.strip() if marker == "COMPLETE " + record["base"] else ""
 
 
