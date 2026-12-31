@@ -2004,6 +2004,78 @@ sys.exit(int(os.environ['STUB_EXIT']))
         self.assertIn("## Review feedback\n(none)", transfer.read_text())
         self.assertFalse((handoff.parent / "feedback.md").exists())
 
+    def test_old_feedback_stays_history_after_the_worker_moves_on(self):
+        for name in ("advanced", "rejected"):
+            with self.subTest(name=name):
+                _, report = self.reviewed(name, "CHANGES")
+                notes = flow.Project().home / name / "notes"
+                self.tabs.clear()
+                self.cli("resume", name, "--fresh")
+                original = report.read_bytes()
+                self.assertEqual((notes / "feedback.md").read_bytes(), original)
+                if name == "rejected":
+                    sha = self.finish(name, "api.py", "v2")
+                    reviewer = flow.Project().task(name)["attempts"][-1]
+                    Path(reviewer["exit_file"]).write_text("1")
+                    self.tabs.clear()
+                    with contextlib.redirect_stderr(io.StringIO()) as warning:
+                        self.cli("resume", name, "--fresh")
+                    self.assertFalse((notes / "feedback.md").exists())
+                    self.assertIn("Review feedback omitted", warning.getvalue())
+                else:
+                    sha = self.commit(notes.parent / "code", "api.py", "v2")
+                self.tabs.clear()
+                self.cli("handoff", name)
+                transfer = Path(flow.Project().task(name)["attempts"][-1]["handoff"]).read_text()
+                self.assertIn(f"HEAD: {sha}", transfer)
+                self.assertIn("## Review feedback\n(none)", transfer)
+                self.assertFalse((notes / "feedback.md").exists())
+                self.assertEqual(report.read_bytes(), original)
+
+    def test_note_can_reach_a_blocked_or_advanced_worker_without_stale_feedback(self):
+        self.reviewed("api", "CHANGES")
+        notes = flow.Project().home / "api/notes"
+        self.assertIn("received", self.cli("followup", "api"))
+        for number, note in enumerate(("Use fixture A.", "Cover empty input."), 2):
+            self.settle()
+            marker = "BLOCKED: need fixture"
+            if number == 3:
+                marker = "READY " + self.commit(notes.parent / "code", "api.py", "v2")
+            (notes / "handoff.md").write_text(marker + "\nUpdated.")
+            with self.assertRaises(flow.Error):
+                self.cli("followup", "api")
+            with contextlib.redirect_stderr(io.StringIO()) as warning:
+                self.assertIn("received", self.cli("followup", "api", "--note", note))
+            self.assertIn("Review feedback omitted", warning.getvalue())
+            self.assertEqual((notes / f"followup-{number}.md").read_text(), note + "\n")
+            self.assertFalse((notes / f"followup-{number}-review.md").exists())
+        self.assertEqual(len(self.typed), 6)
+
+    def test_changes_follow_dirty_work_at_the_reviewed_commit(self):
+        for action in ("resume", "handoff"):
+            with self.subTest(action=action):
+                _, report = self.reviewed(action, "CHANGES")
+                folder = flow.Project().home / action
+                (folder / "code/api.py").write_text("in progress")
+                self.tabs.clear()
+                self.cli(action, action)
+                self.assertEqual((folder / "notes/feedback.md").read_bytes(), report.read_bytes())
+                if action == "handoff":
+                    transfer = Path(flow.Project().task(action)["attempts"][-1]["handoff"])
+                    self.assertIn("## Review feedback\n" + report.read_text(), transfer.read_text())
+
+    def test_legacy_feedback_is_diagnosed_and_omitted(self):
+        _, report = self.reviewed("api", "CHANGES")
+        project = flow.Project()
+        del project.task("api")["review"]["handoff_sha256"]
+        project.save()
+        self.tabs.clear()
+        with contextlib.redirect_stderr(io.StringIO()) as warning:
+            self.cli("resume", "api")
+        self.assertIn("does not record which handoff", warning.getvalue())
+        self.assertFalse((project.home / "api/notes/feedback.md").exists())
+        self.assertIn("Findings and checks.", report.read_text())
+
     def rewrite_on_recheck(self, sha, *, dispatch=False):
         original = flow.Project.checked_head
         checked = False
