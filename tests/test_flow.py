@@ -156,6 +156,37 @@ sys.exit(int(os.environ['STUB_EXIT']))
         self.assertEqual(cwd, run["cwd"])
         return args
 
+    def test_deepseek_monitor_without_program_status(self):
+        self.stub_dsh()
+        self.cli("spawn", "hidden", "deepseek", "Check")
+        self.cli("spawn", "visible", "deepseek", "Check", "--tab")
+        project = flow.Project()
+        for task in project.tasks.values():
+            task["attempts"][0]["started"] -= 60
+        project.save()
+
+        def states():
+            return {row["task"]: row["state"] for row in json.loads(self.cli("monitor", "--json"))["agents"]}
+
+        self.assertEqual(states(), {"hidden": "working", "visible": "working"})
+        self.run_dsh(project.task("hidden")["attempts"][0])
+        self.run_dsh(project.task("visible")["attempts"][0], 7)
+        self.assertEqual(states(), {"hidden": "closed", "visible": "error"})
+
+    def test_deepseek_prewritten_exit_cannot_mask_failure(self):
+        self.stub_dsh()
+        for name, mode in (("hidden", "--background"), ("visible", "--tab")):
+            with self.subTest(mode=mode):
+                self.cli("spawn", name, "deepseek", "Check", mode)
+                run = flow.Project().task(name)["attempts"][0]
+                receipt = Path(run["exit_file"])
+                receipt.write_text("0\n")
+                self.run_dsh(run, 7)
+                self.assertFalse(receipt.is_relative_to(Path(run["output"]).parent))
+                self.assertFalse(flow.runtime.report_ready(run))
+                with self.assertRaisesRegex(flow.Error, "successful exit"):
+                    self.cli("review", name)
+
     def test_deepseek_worker_resume_and_context_isolation(self):
         self.stub_dsh()
         goal = "Fix the 'quote' $(touch wrong)\n--session-id unrelated"
@@ -168,7 +199,6 @@ sys.exit(int(os.environ['STUB_EXIT']))
         with self.assertRaisesRegex(flow.Error, "headless"):
             self.cli("followup", "fix", "--note", "Continue")
         self.assertFalse(self.typed)
-        self.status[first["block"]] = [dict(app="dsh", state="working")]
         row = json.loads(self.cli("monitor", "--json"))["agents"][0]
         self.assertEqual((row["provider"], row["state"]), ("deepseek", "working"))
         args = self.run_dsh(first, 7)
