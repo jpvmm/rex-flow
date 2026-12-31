@@ -1950,13 +1950,20 @@ sys.exit(int(os.environ['STUB_EXIT']))
         project = flow.Project()
         task = project.task("api")
         data = project.handoff_bytes(task, sha)
-        self.tabs.pop(task["attempts"][-1]["block"])
+        reviewer = task["attempts"][-1]
+        receipt = Path(reviewer["exit_file"])
+        receipt.write_text("bad")
+        with self.assertRaisesRegex(flow.Error, "blocks a new review"):
+            self.cli("review", "api")
+        receipt.unlink()
+        self.tabs.pop(reviewer["block"])
         self.assertIn("APPROVED", self.cli("review", "api"))
         for run in task["attempts"]:
             for value in (b"1\n", b"bad", b"\xff"):
                 with self.subTest(role=run["role"], value=value):
                     receipt = Path(run["exit_file"])
                     receipt.write_bytes(value)
+                    self.assertEqual(json.loads(self.cli("status", "--offline", "--json"))["tasks"][0]["evidence"], "")
                     with self.assertRaises(flow.Error):
                         project.check_approval(task, sha, data)
                     self.assertFalse(self.agent_row("api")["available"])

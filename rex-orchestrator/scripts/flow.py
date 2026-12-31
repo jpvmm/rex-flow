@@ -613,10 +613,6 @@ def read(path):
     return path.read_text() if path.is_file() else ""
 
 
-def first_line(path):
-    return (read(path).split("\n", 1)[0]).strip()
-
-
 def read_bytes(path):
     path = local_file(Path(path))
     return path.read_bytes() if path.is_file() else b""
@@ -886,22 +882,39 @@ class Project:
             raise Error(f"Expected READY {sha} and verification evidence in {path}")
         return data
 
-    def review_record(self, task):
-        """The review record with the reviewer attempt it describes, or a refusal if they disagree."""
-        try:
-            review, run = checks.review(task, PROVIDERS)
-            if not runtime.report_ready(run):
-                raise ValueError("DeepSeek review has no successful exit")
-            return review, run
-        except ValueError as exc:
-            raise Error(f"Missing, negative or stale review: {exc}. Run review {task['id']} "
-                        "for a new review.") from None
+    def check_worker(self, task):
+        worker = worker_context.last_worker(task)
+        agent = task.get("agent")
+        if agent not in tuple(PROVIDERS) or not worker or worker.get("agent") != agent:
+            raise Error("Missing, negative or stale review: task and worker providers must agree.")
+        if not runtime.report_ready(worker):
+            raise Error(f"{agent} worker has no successful exit. Check status before review.")
 
-    def check_approval(self, task, sha, data):
-        """Accept only an approval of this commit and of these exact handoff bytes."""
-        name, (r, run) = task["id"], self.review_record(task)
-        if sha != r["sha"] or verdict(r["file"], sha) != "APPROVED":
+    def checked_review(self, task, sha, data):
+        """Return the verdict and the exact feedback bytes for this handoff."""
+        name = task["id"]
+        try:
+            r, run = checks.review(task, PROVIDERS)
+        except ValueError as exc:
+            raise Error(f"Missing, negative or stale review: {exc}. Run review {name} "
+                        "for a new review.") from None
+        self.check_worker(task)
+        if sha != r["sha"]:
             raise Error("Missing, negative or stale review. Review the current commit first.")
+        if "handoff_sha256" not in r:
+            raise Error("This review does not record which handoff it covered. "
+                        f"Run review {name} for a review bound to the current evidence.")
+        if r["handoff_sha256"] != hashlib.sha256(data).hexdigest():
+            raise Error(f"Handoff changed after review. Run review {name} to review the current evidence.")
+        if read_bytes(Path(r["file"]).parent / "handoff.md") != data:
+            raise Error("The reviewer's copy of the handoff is missing or changed, so this review cannot "
+                        f"be verified. Run review {name} for a new review.")
+        if not runtime.report_ready(run):
+            return None, None
+        feedback = read_bytes(r["file"])
+        result = verdict(r["file"], sha, feedback)
+        if not result:
+            return None, None
         # The reviewer read this checkout. If it moved or changed, the verdict describes other code.
         try:
             moved = head(run["cwd"]) != sha
@@ -910,34 +923,39 @@ class Project:
         if moved:
             raise Error(f"The review checkout moved. Review the exact task commit again with review {name}.")
         clean(run["cwd"])
-        if "handoff_sha256" not in r:
-            raise Error("This approval does not record which handoff it covered. "
-                        f"Run review {name} for a review bound to the current evidence.")
-        if r["handoff_sha256"] != hashlib.sha256(data).hexdigest():
-            raise Error(f"Handoff changed after review. Run review {name} to review the current evidence.")
-        if read_bytes(Path(r["file"]).parent / "handoff.md") != data:
-            raise Error("The reviewer's copy of the handoff is missing or changed, so this approval cannot "
-                        f"be verified. Run review {name} for a new review.")
+        return result, feedback
+
+    def check_approval(self, task, sha, data):
+        if self.checked_review(task, sha, data)[0] != "APPROVED":
+            raise Error("Missing, negative or stale review. Review the current commit first.")
+
+    def review_feedback(self, task):
+        if task.get("review") is not None:
+            return self.checked_review(task, *self.checked_head(task))[1]
 
     def bound_report(self, task, sha, data=None):
         """Return the handoff text for reuse or integration after checking what vouches for it."""
         if data is None:
             data = self.handoff_bytes(task, sha)
-        merged = task["state"] == "merged"
-        if not merged:
+        if task["state"] == "merged":
+            self.check_worker(task)
+            latest = task["attempts"][-1]
+            if latest["role"] == "reviewer" and not runtime.report_ready(latest):
+                raise Error("The reviewer has no successful exit.")
+            if "handoff_sha256" in task:
+                intact = task["handoff_sha256"] == hashlib.sha256(data).hexdigest()
+            else:
+                intact = "handoff_hash" not in task or task["handoff_hash"] == legacy_hash(data)
+            if not intact:
+                raise Error("Handoff changed after merge.")
+        else:
             current, evidence = self.checked_head(task)
             if current != sha:
                 raise Error(f"Task {task['id']} moved to a new commit. Its handoff and review must cover it first.")
             if evidence != data:
                 raise Error(f"Handoff changed during verification. Run review {task['id']} for the new evidence.")
-        if not merged and (task["state"] == "reviewing" or task.get("review") is not None):
-            self.check_approval(task, sha, data)
-        if merged and "handoff_sha256" in task:
-            intact = task["handoff_sha256"] == hashlib.sha256(data).hexdigest()
-        else:
-            intact = task.get("handoff_hash", legacy_hash(data)) == legacy_hash(data)
-        if not intact:
-            raise Error("Handoff changed after merge.")
+            if task["state"] == "reviewing" or task.get("review") is not None:
+                self.check_approval(task, sha, data)
         return data.decode("utf-8")
 
     def workers(self, live=None):
@@ -948,7 +966,7 @@ class Project:
                 continue
             block = worker.get("block")
             pane = "unknown" if live is None or not block else ("open" if block in live else "closed")
-            row = dict(task=task["id"], agent=worker["agent"], goal=task["goal"], state=task["state"],
+            row = dict(task=task["id"], agent=worker.get("agent"), goal=task["goal"], state=task["state"],
                        decision=worker.get("decision"), planned_files=task.get("files", []),
                        started=worker["started"], pane=pane, block=block, available=False, reviewed=False,
                        files=[],
@@ -963,15 +981,10 @@ class Project:
                     git(self.root, "merge-base", "--is-ancestor", sha, "HEAD")
                     reason = "Merged into the current history."
                 else:
-                    if not first_line(local_file(self.notes(task) / "handoff.md")).startswith("READY "):
+                    if not report_parts(read_bytes(self.notes(task) / "handoff.md"))[0].startswith("READY "):
                         continue
                     sha, evidence = self.checked_head(task)
                     review = task.get("review")
-                    if review is not None or task["state"] == "reviewing":
-                        review, _ = self.review_record(task)
-                        if review["sha"] != sha or verdict(review["file"], sha) != "APPROVED":
-                            row["reason"] = "Review is pending, stale or requests changes."
-                            continue
                     git(self.root, "merge-base", "--is-ancestor", task["base"], "HEAD")
                     reason = ("Approved but unmerged." if review else "Ready, unreviewed and unmerged.") + \
                         " Reuse knowledge only. Queue code dependencies with after."
@@ -1098,9 +1111,7 @@ class Project:
         return self.home / task["id"] / "notes"
 
     def checked_head(self, task):
-        worker = worker_context.last_worker(task)
-        if worker and not runtime.report_ready(worker):
-            raise Error("DeepSeek worker has no successful exit. Check status before review.")
+        self.check_worker(task)
         work = self.work(task)
         if git(work, "symbolic-ref", "--short", "HEAD") != task["branch"]:
             raise Error("Task checkout changed branches.")
@@ -1111,15 +1122,14 @@ class Project:
         git(work, "merge-base", "--is-ancestor", task["base"], sha)
         return sha, self.handoff_bytes(task, sha)
 
-    def transfer(self, task, agent, note, attempt):
+    def transfer(self, task, agent, note, attempt, feedback):
         work, notes = self.work(task), self.notes(task)
         sha = head(work)
         git(work, "merge-base", "--is-ancestor", task["base"], sha)
         files = git(work, "diff", "--name-status", task["base"], sha)
         status = git(work, "status", "--porcelain", "--untracked-files=all")
         last = read(local_file(notes / "handoff.md"))
-        review = Path(task["review"]["file"]) if task.get("review") else notes / "feedback.md"
-        feedback = read(local_file(review))
+        feedback = (feedback or b"").decode() if task.get("review") else read(local_file(notes / "feedback.md"))
         text = (
             f"# {task['id']} · {task['agent']} → {agent}\n\n{task['goal']}\n\n"
             f"Branch: {task['branch']}\nBase: {task['base']}\nHEAD: {sha}\n"
@@ -1166,13 +1176,14 @@ class Project:
             options, conversation = worker_context.launch_options(agent, work, decision["mode"], parent_id)
             if git(work, "symbolic-ref", "--short", "HEAD") != task["branch"]:
                 raise Error("Task checkout changed branches.")
+            feedback = None
+            with contextlib.suppress(*FAILURES):
+                feedback = self.review_feedback(task)
             if task["agent"] != agent:
-                transfer = self.transfer(task, agent, note, attempt)
-            if task.get("review"):
-                report = Path(task["review"]["file"])
-                if report.is_file():
-                    shutil.copyfile(report, notes / "feedback.md")
-                task.pop("review")
+                transfer = self.transfer(task, agent, note, attempt, feedback)
+            if feedback:
+                local_file(notes / "feedback.md").write_bytes(feedback)
+            task.pop("review", None)
             output = notes / "handoff.md"
             instructions = (
                 f"Read {notes} for prior handoffs and feedback. Inspect existing changes before editing. "
@@ -1342,24 +1353,17 @@ class Project:
 
     def review_exists(self, t, sha, evidence, live, new, requested):
         """Answer a repeated request with the intact review that already covers this commit and handoff."""
-        try:
-            r, latest = checks.review(t, PROVIDERS)
-        except ValueError:
+        if new or t["state"] != "reviewing":
             return False
-        if (new or (requested and requested != r["agent"]) or t["state"] != "reviewing" or r["sha"] != sha
-                or r.get("handoff_sha256") != hashlib.sha256(evidence).hexdigest()):
-            return False
-        result = verdict(r["file"], sha)
-        if not runtime.report_ready(latest):
-            result = None
         try:
-            # Merge would reject these. Reporting the review as usable would leave no way forward.
-            damaged = read_bytes(Path(r["file"]).parent / "handoff.md") != evidence or (
-                result == "APPROVED" and (head(latest["cwd"]) != sha or git(
-                    latest["cwd"], "status", "--porcelain", "--untracked-files=normal")))
+            result, _ = self.checked_review(t, sha, evidence)
         except FAILURES:
-            damaged = True
-        if damaged or (not result and (latest.get("block") not in live or runtime.exit_status(latest) is not None)):
+            return False
+        r, latest = t["review"], t["attempts"][-1]
+        if requested and requested != r["agent"]:
+            return False
+        if not result and (latest.get("block") not in live
+                           or runtime.exit_status(latest, missing="pending") != "pending"):
             return False
         print(f"Review attempt {len(t['attempts'])} by {r['agent']} already covers commit {sha[:12]} and this "
               f"handoff: {result or 'pending'}. Launch {latest.get('launch_id', 'unrecorded')}, session "
@@ -1378,6 +1382,8 @@ class Project:
                 sha = r["sha"] if latest is run else None
         if type(sha) is not str or not checks.COMMIT.fullmatch(sha):
             return "it does not record which commit it reviewed, so its verdict cannot be checked"
+        if not runtime.report_ready(run):
+            return "its provider has no successful exit"
         if not verdict(run["output"], sha):
             return "its verdict is missing or incomplete"
         try:
@@ -1507,8 +1513,9 @@ class Project:
         name, worker = t["id"], worker_context.last_worker(t)
         if not worker:
             raise Error("This task has no worker attempt. Use run for queued tasks.")
-        if worker["agent"] not in HOSTS and not args.cancel:
-            raise Error(f"DeepSeek is headless. Wait for exit and use resume {name} --note instead.")
+        if not args.cancel and worker.get("agent") not in tuple(HOSTS):
+            raise Error("Follow-up requires Codex or Claude. DeepSeek is headless. "
+                        f"Wait for exit and use resume {name} --note instead.")
         history = checks.followups(worker)
         last = history[-1] if history else {}
         # A resume can leave the reservation on an earlier worker attempt.
@@ -1529,10 +1536,7 @@ class Project:
         note = args.note.strip()
         if len(note) > 12000 or "\0" in note:
             raise Error("Keep the note under 12000 characters.")
-        r = self.review_record(t)[0] if t.get("review") is not None else None
-        feedback = read_bytes(r["file"]) if r else None
-        if r and not verdict(r["file"], r["sha"], feedback):
-            feedback = None
+        feedback = self.review_feedback(t)
         if feedback is None and not note:
             raise Error("No completed review and no --note. There is nothing to send.")
         digest = hashlib.sha256((feedback or b"") + b"\0" + note.encode()).hexdigest()
@@ -1742,6 +1746,25 @@ class Project:
             self.save()
             print(f"{name} → {role} · {agent} · {run['launch_mode']} · {work}")
 
+    def report_marker(self, task, run):
+        """Show complete task reports without making status depend on a checkout."""
+        try:
+            self.check_worker(task)
+            if run.get("role") == "reviewer":
+                review, reviewer = checks.review(task, PROVIDERS)
+                if not runtime.report_ready(reviewer):
+                    return ""
+                result = verdict(review["file"], review["sha"])
+                return f"{result} {review['sha']}" if result else ""
+            if type(run.get("output")) is not str:
+                return ""
+            marker, body = report_parts(read_bytes(run["output"]))
+        except (Error, OSError, ValueError):
+            return ""
+        if marker == "BLOCKED" or (body and marker.startswith("READY ") and checks.COMMIT.fullmatch(marker[6:])):
+            return marker
+        return ""
+
     def status(self, as_json=False, offline=False):
         self.load()
         live, warning = None, None
@@ -1757,7 +1780,7 @@ class Project:
             block = latest.get("block")
             pane = "unknown" if live is None or not block else ("open" if block in live else "closed")
             waiting = [d for d in t["after"] if self.task(d)["state"] != "merged"]
-            evidence = first_line(Path(latest["output"])) if latest else ""
+            evidence = self.report_marker(t, latest) if latest else ""
             rows.append(dict(t, pane=pane, waiting=waiting, evidence=evidence, exit_code=exit_code(latest),
                              requested_permissions=latest.get("requested_permissions"),
                              provider=latest.get("agent", t["agent"])))

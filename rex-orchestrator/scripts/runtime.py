@@ -162,23 +162,27 @@ def reconcile(project, rex, selected=None, checked=False):
         project.save()
 
 
-def exit_status(run):
-    if not run.get("exit_file"):
+def exit_status(run, *, missing=None):
+    """Only an absent receipt may use the caller's default. Invalid receipts never count as success."""
+    if "exit_file" not in run:
+        return missing
+    try:
+        path = local_file(Path(run["exit_file"]))
+        value = path.read_bytes().strip()
+    except FileNotFoundError:
+        return missing
+    except (OSError, TypeError, ValueError):
         return None
-    path = local_file(Path(run["exit_file"]))
-    if not path.exists():
-        return None
-    value = path.read_text().strip()
     if path.name.startswith(".dsh-result-"):
-        if not value.startswith("exit "):
+        if not value.startswith(b"exit "):
             return None
         value = value[5:]
-    return int(value) if value.isdecimal() and len(value) <= 3 else None
+    return int(value) if value.isdigit() and len(value) <= 3 else None
 
 
 def report_ready(run):
     """Interactive agents can finish a report while their conversation stays open."""
-    return run.get("agent") != "deepseek" or exit_status(run) == 0
+    return exit_status(run, missing=None if run.get("agent") == "deepseek" else 0) == 0
 
 
 def limit():
