@@ -138,6 +138,8 @@ rex-flow council start storage 'Which storage model fits?' --agent deepseek
 
 Use `"agent": "deepseek"` in a parallel plan or `decide --agent deepseek` for delegation advice. Claude and Codex remain the interactive hosts for `chat` and `auto`. Each DeepSeek attempt runs `dsh headless` once in its checkout, even in a visible tab. Check `status --offline --json` and `show ID` for exit errors and reports. For DeepSeek tasks, `exit_code` is null until a result is recorded. A zero exit code and the required report are both necessary. A tool denial can still end in exit zero.
 
+The monitor shows a live DeepSeek block as `working` until the launcher records an exit, even without a program status row. This indicates an open attempt and cannot distinguish progress from a stall. A recorded nonzero exit shows `error`. New attempts store the exit record beside the checkout and notes, outside both default write grants. A missing record cannot authorize review or approval.
+
 After the terminal closes, use `rex-flow resume login --note 'Address the review findings'`. DeepSeek starts a fresh session using the checkout and notes. It has no interactive `followup`. Related tasks can reuse a verified DeepSeek handoff. Rex Flow never looks up a DeepSeek conversation or forks one.
 
 ## Agent permissions

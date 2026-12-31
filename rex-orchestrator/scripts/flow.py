@@ -401,11 +401,9 @@ def chat(agent, resume=None):
     os.execv(argv[0], argv)
 
 
-def open_tab(session, cwd, label, agent, brief, notes=None, options=(), worker_dir=None):
+def open_tab(session, cwd, label, agent, brief, notes=None, options=(), worker_dir=None, exit_file=""):
     argv, mode = agent_command(agent, brief, notes, options, worker_dir)
-    exit_file = ""
     if agent == "deepseek":
-        exit_file = str(notes / f".dsh-exit-{time.time_ns()}")
         argv = runtime.interactive(exit_file, str(cwd), *argv, script=runtime.BACKGROUND)
     elif agent == "codex":
         if notes:
@@ -739,7 +737,7 @@ class Project:
         else:
             self.save()
             run.update(open_tab(session, Path(run["cwd"]), f"{name} · {role} · {run['agent']}",
-                                run["agent"], brief, notes, options, worker_dir))
+                                run["agent"], brief, notes, options, worker_dir, run.get("exit_file", "")))
 
     def add(self, plan, dry_run=False):
         self.check_target()

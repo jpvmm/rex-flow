@@ -28,7 +28,7 @@ You are the coordinator in this chat. Keep that role across follow-ups. Do not s
 
 Use `deepseek` when requested for a worker, parallel plan entry, reviewer or council. Check for `dsh` in `doctor`. Keep `chat` and `auto` on Claude or Codex. DeepSeek runs once via `dsh headless`. The default workspace grant includes the attempt notes and, for implementation workers only, shared Git metadata including hooks and refs. Use only for trusted work. Respect the configured permission mode.
 
-Check the exit status and required report before accepting evidence. Never type into a DeepSeek terminal. After it closes, use `resume ID --note '...'` for feedback. Each launch uses a fresh session and the task notes. Related tasks can reuse verified handoffs only.
+For DeepSeek, `working` means the block is live without a recorded exit. Check the exit status and required report before accepting evidence. Never type into a DeepSeek terminal. After it closes, use `resume ID --note '...'` for feedback. Each launch uses a fresh session and the task notes. Related tasks can reuse verified handoffs only.
 
 ## Terminal placement
 

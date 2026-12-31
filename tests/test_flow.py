@@ -181,6 +181,7 @@ sys.exit(int(os.environ['STUB_EXIT']))
                 run = flow.Project().task(name)["attempts"][0]
                 receipt = Path(run["exit_file"])
                 receipt.write_text("0\n")
+                self.assertFalse(flow.runtime.report_ready(run))
                 self.run_dsh(run, 7)
                 self.assertFalse(receipt.is_relative_to(Path(run["output"]).parent))
                 self.assertFalse(flow.runtime.report_ready(run))

@@ -170,6 +170,8 @@ def managed(project, session, rex, errors):
             if code is not None:
                 stamp = Path(run["exit_file"]).stat().st_mtime if run.get("exit_file") else started
                 state = "error" if code else "closed"
+            elif pane and run["agent"] == "deepseek":
+                state = "working"
             elif pane:
                 data = json.loads(rex("block", "call", "-b", block, "program_status"))
                 state, when = activity(records(data), run["agent"])
