@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from string import Template
 import sys
 import unittest
 from unittest.mock import patch
@@ -117,7 +118,8 @@ class CompatibilityTest(unittest.TestCase):
             path = self.state / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text)
-        self.stored = STORED.replace("$STATE", str(self.state)).replace("$REPO", str(self.repo))
+        paths = dict(STATE=self.state, REPO=self.repo)
+        self.stored = Template(STORED).substitute({key: json.dumps(str(path))[1:-1] for key, path in paths.items()})
         (self.state / "status.json").write_text(self.stored)
 
     def files(self):
