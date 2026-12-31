@@ -97,6 +97,10 @@ def rex_path():
     cli = shutil.which("rex")
     if cli:
         return cli
+    # A Rex server started by systemd may not have the per-user install on PATH.
+    user_cli = Path.home() / ".local/bin/rex"
+    if os.access(user_cli, os.X_OK):
+        return str(user_cli)
     versions = Path.home() / "Library/Application Support/com.superlogical.rex/RexServer/Versions"
     builds = sorted((p.name for p in versions.glob("[0-9]*") if p.name.isdigit()), key=int, reverse=True)
     for build in ["Current", *builds]:
@@ -1626,7 +1630,7 @@ class Project:
         git(self.root, "merge-base", "--is-ancestor", t["base"], "HEAD")
         digest = legacy_hash(evidence)
         self.memory.check_merge(git, t["base"], sha)
-        git(self.root, "merge-tree", "--write-tree", "--quiet", "HEAD", sha)
+        git(self.root, "merge-tree", "--write-tree", "HEAD", sha)
         git(self.root, "merge", "--no-edit", sha)
         git(self.root, "merge-base", "--is-ancestor", sha, "HEAD")
         t.update(state="merged", merged=sha, handoff_hash=digest,

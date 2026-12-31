@@ -24,7 +24,7 @@ The layout above is illustrative. Workers and reviewers run in detached Rex term
 
 ## Install on macOS
 
-Use a local Rex session with **Bash or Zsh**, Python 3.9 or newer, Git with `git merge-tree --write-tree --quiet`, and the signed-in `codex` and `claude` CLIs on your PATH. These are the default review partners. You can also [use DeepSeek](docs/operations.md#optional-deepseek-provider) for workers, reviews and councils with the optional `dsh` CLI.
+Use a local Rex session with **Bash or Zsh**, Python 3.9 or newer, Git 2.38 or newer, and the signed-in `codex` and `claude` CLIs on your PATH. These are the default review partners. You can also [use DeepSeek](docs/operations.md#optional-deepseek-provider) for workers, reviews and councils with the optional `dsh` CLI.
 
 ```sh
 git clone https://github.com/jpvmm/rex-flow.git ~/rex-flow
@@ -50,6 +50,8 @@ dofile(os.getenv("HOME") .. "/rex-flow/rex-flow.lua")
 | **Ctrl+Cmd+O** | Picks a Rex session, then an open, new or saved Codex conversation |
 | **Ctrl+Cmd+B** | Shows or reopens Agents beside the focused project terminal |
 | **Ctrl+Shift+Cmd+D** | Opens a fresh [DeepSeek terminal](docs/operations.md#optional-deepseek-provider) in the focused folder |
+
+**Sessions on a remote host:** Rex for Mac runs shortcuts from the Mac's own `init.lua`, so keep the `dofile` line there. Install Rex Flow on the host too, with the same two setup commands. The shortcuts then run Rex Flow and browse folders on the machine that owns the focused session. Update both clones together.
 
 To open Claude, choose **Rex: Talk to Claude** from the command palette. The pickers and palette actions come from [rex-flow.lua](rex-flow.lua).
 
