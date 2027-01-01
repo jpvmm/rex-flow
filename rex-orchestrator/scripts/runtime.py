@@ -3,6 +3,8 @@
 import json
 import os
 import pwd
+import re
+import stat
 import subprocess
 import time
 from pathlib import Path
@@ -17,14 +19,37 @@ BACKGROUND = r'''
 status_file=$1
 work=$2
 shift 2
+finite=
+if [[ ${status_file##*/} == .rex-finite-* ]]; then
+    finite=1
+    expected_home=$1
+    expected_config=$2
+    shift 2
+fi
 if [[ -x "${1%/*}/node" ]]; then export PATH="${1%/*}:$PATH"; fi
 if [[ ! . -ef "$work" ]]; then
     code=125
+elif [[ $finite ]]; then
+    code=125
+    notes=${work%/*}/notes
+    if [[ $HOME == "$expected_home" && ! ${GIT_DIR:-}${GIT_WORK_TREE:-}${GIT_COMMON_DIR:-} ]] &&
+       [[ -d "$notes" && ! -L "$notes" && -r "$notes" && -w "$notes" && -x "$notes" ]] &&
+       { [[ $expected_config && ${CODEX_HOME:-"$HOME/.codex"} == "$expected_config" ]] ||
+         [[ ! $expected_config && ! ${CLAUDE_CONFIG_DIR:-} ]]; }; then
+        code=0
+        "$@" </dev/null || code=$?
+    fi
 else
     code=0
     "$@" || code=$?
 fi
-if [[ ${status_file##*/} == .dsh-result-* ]]; then
+if [[ $finite ]]; then
+    (umask 077
+     [[ ! -d "$status_file" ]] &&
+     tmp=$(mktemp "$status_file.XXXXXXXX") &&
+     printf 'exit %s %d\n' "${status_file##*/}" "$code" > "$tmp" &&
+     mv -f "$tmp" "$status_file") || :
+elif [[ ${status_file##*/} == .dsh-result-* ]]; then
     (umask 077
      tmp=$(mktemp "$status_file.XXXXXXXX") &&
      printf 'exit %d\n' "$code" > "$tmp" &&
@@ -105,12 +130,18 @@ def target(rex, session):
     return location.get("session_id", session)
 
 
+def finite_receipt(run):
+    return Path(run["cwd"]).parent / f".rex-finite-{run['agent']}-{run['role']}-{run['launch_id']}"
+
+
 def prepare(run, session, name, role, mode, notes):
     token = uuid4().hex
     run.update(launch_id=token, rex_session=session, launch_mode=mode)
     if mode == "background":
         run["label"] = f"RF {name} {role} {token} · close stops agent"
-    if run["agent"] == "deepseek":
+    if run.get("finite"):
+        run["exit_file"] = str(finite_receipt(run))
+    elif run["agent"] == "deepseek":
         # The headless process has write access to notes and the checkout.
         run["exit_file"] = str(notes.parent / (".dsh-result-" + token))
     elif mode == "background":
@@ -118,10 +149,15 @@ def prepare(run, session, name, role, mode, notes):
 
 
 def create(rex, run, argv):
+    env = []
+    if run.get("finite"):
+        home = str(Path.home())
+        config = (os.environ.get("CODEX_HOME") or str(Path(home) / ".codex")) if run["agent"] == "codex" else ""
+        env = [home, config]
     request = dict(flavor="com.superlogical.terminal.shell", label=run["label"],
                    idempotency_key=run["launch_id"],
                    options=dict(shell="none", login=False, cwd=run["cwd"], size=dict(columns=112, rows=32),
-                                command=interactive(run["exit_file"], run["cwd"], *argv, script=BACKGROUND)))
+                                command=interactive(run["exit_file"], run["cwd"], *env, *argv, script=BACKGROUND)))
     result = api(rex, run["rex_session"], "session.new_block", **request)
     if not isinstance(result, dict) or not isinstance(result.get("block_id"), str) or not result["block_id"]:
         raise ValueError("Missing block ID. Inspect the launch before retrying.")
@@ -164,17 +200,39 @@ def reconcile(project, rex, selected=None, checked=False):
 
 def exit_status(run, *, missing=None):
     """Only an absent receipt may use the caller's default. Invalid receipts never count as success."""
-    if "exit_file" not in run:
-        return missing
     try:
+        if "finite" in run:
+            if (run["finite"] is not True or run.get("launch_mode") != "background"
+                    or run.get("agent") not in ("codex", "claude") or run.get("role") not in ("worker", "reviewer")
+                    or not re.fullmatch(r"[0-9a-f]{32}", run.get("launch_id", ""))):
+                return None
+            path = finite_receipt(run)
+            work = Path(run["cwd"])
+            notes = Path(run["output"]).parent
+            if (run.get("exit_file") != str(path) or not path.is_absolute()
+                    or work.name != "code" or work.resolve() != work
+                    or notes != path.parent / "notes" or notes.resolve() != notes):
+                return None
+            prefix = re.escape(f"exit {path.name} ".encode())
+            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as receipt:
+                metadata = os.fstat(receipt.fileno())
+                if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid()
+                        or metadata.st_nlink != 1 or metadata.st_mode & 0o077):
+                    return None
+                code = re.fullmatch(prefix + rb"(0|[1-9][0-9]{0,2})\n", receipt.read(len(prefix) + 5))
+            return int(code[1]) if code and int(code[1]) <= 255 else None
+        if "exit_file" not in run:
+            return missing
         path = local_file(Path(run["exit_file"]))
+        if path.name.startswith(".rex-finite-"):
+            return None
         dsh_result = path.name.startswith(".dsh-result-")
         if dsh_result and run.get("agent") != "deepseek":
             return None
         value = path.read_bytes().strip()
     except FileNotFoundError:
         return missing
-    except (OSError, TypeError, ValueError):
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
         return None
     if dsh_result:
         if not value.startswith(b"exit "):
@@ -185,7 +243,8 @@ def exit_status(run, *, missing=None):
 
 def report_ready(run):
     """Interactive agents can finish a report while their conversation stays open."""
-    return exit_status(run, missing=None if run.get("agent") == "deepseek" else 0) == 0
+    needs_receipt = "finite" in run or run.get("agent") == "deepseek"
+    return exit_status(run, missing=None if needs_receipt else 0) == 0
 
 
 def limit():
@@ -238,8 +297,12 @@ def capacity(project, rex, active_blocks, errors, readings=None):
             continue
         counted.add(block)
         try:
+            exited = exit_status(run) is not None
+            if "finite" in run and not exited:
+                available -= 1
+                continue
             rows = records(status_reading(rex, block, readings))
-            if exit_status(run) is not None:
+            if exited:
                 # The exited provider's own row is stale. A child that outlived it still works here.
                 if unsettled(rows, run["agent"], exited=True):
                     available -= 1
