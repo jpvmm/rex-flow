@@ -4,7 +4,7 @@
 
 > Have Codex review Claude’s login fix. If there are findings, send them to the original worker. Review the corrected commit once, then stop. Keep the terminals open and leave the branch unmerged.
 
-Give the coordinator a stopping point. A limit such as “at most two new reviews” is an instruction to the coordinator. The CLI has no automatic round limit. The following examples use the task ID `login`. Replace it with your task ID or describe the task in chat.
+The coordinator reviews and verifies every delivery, counts each reviewer launch including replacements and stops at three per delivery. By then it reproduces disputed findings and records its decision. That decision is not an approval, so `merge` still requires `APPROVED`. A tighter limit such as “at most two new reviews” wins. These are instructions to the coordinator. The CLI has no automatic round limit. At the limit it reads results with `show` or `status`, because `review` can launch a replacement. Uncommitted direct work cannot use `review`. Its self-review is not independent, so work that needs an independent review is delegated from the start, or the gap is reported when you require solo work. The following examples use the task ID `login`. Replace it with your task ID or describe the task in chat.
 
 ## Know what was approved
 
@@ -34,10 +34,12 @@ Check the attempt, launch ID, block and session named in the refusal. Ask “Whi
 
 | Situation | Command | Result |
 | --- | --- | --- |
-| Review finished and the original worker is waiting | `rex-flow followup login` | Saves the review feedback and points the original worker to it. |
-| Extra instructions, with or without a completed review | `rex-flow followup login --note 'Add a test for expired sessions.'` | Saves the note and includes available completed feedback. |
-| The task’s earlier terminals have closed | `rex-flow resume login` | Starts another attempt using the existing task checkout and available context. |
+| The task’s earlier terminals have closed | `rex-flow resume login --note 'Add a test for expired sessions.'` | Starts another attempt with the review findings, the note, the existing checkout and available context. |
+| Review finished and the original worker is still open and idle | `rex-flow followup login` | Saves the review feedback and points the original worker to it. |
+| Extra instructions for that open worker, with or without a completed review | `rex-flow followup login --note 'Add a test for expired sessions.'` | Saves the note and includes available completed feedback. |
 | Another provider should take over | `rex-flow handoff login --to codex` | Requests a [provider transfer](workflows.md#switch-providers). |
+
+Resuming after confirmed closure is the dependable route. Terminals do not necessarily close when work finishes. A follow-up is a best-effort convenience that types into a terminal. The coordinator does not retry a refused or unconfirmed one.
 
 A follow-up uses the **existing** worker, terminal, branch and worktree. The launcher saves `followup-N-review.md` and/or `followup-N.md` in the worker’s notes, then types one line pointing to those files. Numbers are unique across task attempts. Existing files stay intact.
 
@@ -57,7 +59,7 @@ Run from a different terminal in the worker’s Rex session. A follow-up needs a
 1. Check the worker pane Rex Flow tried to show beside the caller. If that failed, use the exact `attach` command in the error or `rex-flow logs LAUNCH_ID`. Select the **worker’s launch ID**. The task ID may now refer to the reviewer.
 2. If the worker changed after typing, the launcher may have withheld Enter. Inspect the composer and leave any unsent text for the user. Check whether work has already started.
 3. Once you understand what happened, release the held reservation with `rex-flow followup login --cancel`. This neither types nor withdraws a line already in the terminal. It cannot undo work that started.
-4. Decide whether to wait, resume a confirmed closed worker or issue a new instruction. The reservation can outlive a missing pane or a resumed task. A normal retry cannot clear it.
+4. Do not send the same feedback again, even if the pane looks empty. Wait, or resume a confirmed closed worker with `--note`. The reservation can outlive a missing pane or a resumed task. A normal retry cannot clear it.
 
 ## Merge or reuse the result
 
