@@ -26,14 +26,16 @@ The layout above is illustrative. Workers and reviewers run in detached Rex term
 
 Use a local Rex session with **Bash or Zsh**, Python 3.9 or newer, Git 2.38 or newer, and the signed-in `codex` and `claude` CLIs on your PATH. These are the default review partners. You can also [use DeepSeek](docs/operations.md#optional-deepseek-provider) for workers, reviews and councils with the optional `dsh` CLI.
 
+`~/rex-flow` must not exist yet. If it does, stop and [check that install](docs/updating.md#1-check) instead.
+
 ```sh
-git clone https://github.com/jpvmm/rex-flow.git ~/rex-flow
-python3 ~/rex-flow/rex-orchestrator/scripts/flow.py setup
+git clone https://github.com/jpvmm/rex-flow.git ~/rex-flow &&
+python3 -B ~/rex-flow/rex-orchestrator/scripts/flow.py setup
 ```
 
-Setup links the launcher and eight skills for both providers. Keep this clone in place. Setup leaves existing conflicting files and permission settings alone. From a Rex terminal in your project, run `~/.local/bin/rex-flow doctor` to check the session and provider setup. See [installation and updates](docs/operations.md#installation-and-updates) for optional pstack support and [refreshing an open conversation](docs/operations.md#already-in-a-conversation).
+Setup links the launcher and eight skills for both providers. Keep this clone in place. Setup leaves existing conflicting files and permission settings alone. From a Rex terminal in your project, run `PYTHONDONTWRITEBYTECODE=1 ~/.local/bin/rex-flow doctor` to check the session and provider setup. To update or roll back, follow [the per-machine guide](docs/updating.md). See also [optional pstack support](docs/operations.md#installation-and-updates) and [refreshing an open conversation](docs/operations.md#already-in-a-conversation).
 
-Check the selected shell with `~/.local/bin/rex-flow shell`. Rex Flow starts interactive shells, including the Bash 3.2 shipped with macOS. If you use nvm, make sure [your shell startup file](docs/operations.md#bash-and-zsh) puts Node and the provider CLIs on PATH.
+Check the selected shell with `PYTHONDONTWRITEBYTECODE=1 ~/.local/bin/rex-flow shell`. Rex Flow starts interactive shells, including the Bash 3.2 shipped with macOS. If you use nvm, make sure [your shell startup file](docs/operations.md#bash-and-zsh) puts Node and the provider CLIs on PATH.
 
 ### Optional Rex shortcuts
 
@@ -51,7 +53,7 @@ dofile(os.getenv("HOME") .. "/rex-flow/rex-flow.lua")
 | **Ctrl+Cmd+B** | Shows or reopens Agents beside the focused project terminal |
 | **Ctrl+Shift+Cmd+D** | Opens a fresh [DeepSeek terminal](docs/operations.md#optional-deepseek-provider) in the focused folder |
 
-**Sessions on a remote host:** Rex for Mac runs shortcuts from the Mac's own `init.lua`, so keep the `dofile` line there. Install Rex Flow on the host too, with the same two setup commands. The shortcuts then run Rex Flow and browse folders on the machine that owns the focused session. Update both clones together.
+**Sessions on a remote host:** Rex for Mac runs shortcuts from the Mac's own `init.lua`, so keep the `dofile` line there. Install Rex Flow on the host too, with the same two setup commands. The shortcuts then run Rex Flow and browse folders on the machine that owns the focused session. The Mac loads the Lua. Each machine owns its clone, launcher and skills, so [check, update or roll back](docs/updating.md) one machine at a time.
 
 To open Claude, choose **Rex: Talk to Claude** from the command palette. The pickers and palette actions come from [rex-flow.lua](rex-flow.lua).
 
@@ -83,13 +85,14 @@ Ask “Show my agents here” to add the panel. Delegated work starts from a cle
 
 ## Releases
 
-Rex Flow uses [Semantic Versioning 2.0.0](RELEASING.md#choose-the-version). During initial development (`0.x`), a minor release can include breaking changes. Check the [release notes](https://github.com/jpvmm/rex-flow/releases) before upgrading, or [install a specific version](RELEASING.md#install-a-pinned-tag).
+Rex Flow uses [Semantic Versioning 2.0.0](RELEASING.md#choose-the-version). During initial development (`0.x`), a minor release can include breaking changes. Check the [release notes](https://github.com/jpvmm/rex-flow/releases) before upgrading, then follow [Updating and rollback](docs/updating.md).
 
 ## Guides
 
 | Guide | Use it for |
 | --- | --- |
 | [Sessions, Agents and recovery](docs/operations.md) | Installation, permissions, tab selection, panel controls, capacity, missing terminals and interrupted launches |
+| [Updating and rollback](docs/updating.md) | Per-machine version checks, holds, pinned updates and recovery |
 | [Delegation and project memory](docs/workflows.md) | Direct work, parallel plans, context reuse, provider transfers, councils, checkpoints and worktree recovery |
 | [Reviews and follow-ups](docs/reviews.md) | Duplicate prevention, retries, delivery uncertainty, approval checks and local integration |
 | [Testing Rex Flow](docs/testing.md) | A copyable live exercise, observable results, targeted regression tests and the full suite |
