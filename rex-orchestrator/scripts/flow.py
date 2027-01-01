@@ -27,6 +27,7 @@ import delegation
 import runtime
 import controls
 import inventory
+import model_policy
 import worker_context
 from project_memory import ProjectMemory, SECTIONS, checkpoint_text, local_directory, local_file
 
@@ -318,6 +319,7 @@ def setup(args):
 
 
 def doctor():
+    models = model_policy.load()
     notice = skill_notice()
     if notice["revision"]:
         print("Rex Flow skills", notice["revision"])
@@ -329,6 +331,11 @@ def doctor():
         print(f"{agent:<8} {shutil.which(agent) or 'missing'}")
         print("         orchestrator:", "linked" if (skill_dir(agent) / SKILL.name / "SKILL.md").is_file() else "unlinked")
         print("         pstack:", pstack(agent, Path.cwd()) or "missing (built-in verification fallback)")
+        for role in model_policy.ROLES:
+            choice = models.get((agent, role))
+            if choice:
+                effort = f" (effort {choice.effort})" if choice.effort else ""
+                print(f"         {role} requested model: {choice.model}{effort}")
     print("deepseek", shutil.which(PROVIDERS["deepseek"]) or "missing (optional dsh headless)")
     print("Rex:    ", rex_path())
     for label, check in (("Session", session_id), ("Project", lambda: git(".", "rev-parse", "--show-toplevel"))):
@@ -445,7 +452,7 @@ def trust_claude(roots):
         lock.rmdir()
 
 
-def agent_command(agent, brief, notes=None, options=(), worker_dir=None, cwd=None):
+def agent_command(agent, brief, notes=None, options=(), worker_dir=None, cwd=None, *, model=None):
     cli = executable(agent)
     mode = permission_mode()
     if agent == "deepseek":
@@ -476,6 +483,8 @@ def agent_command(agent, brief, notes=None, options=(), worker_dir=None, cwd=Non
         argv.extend(["--add-dir", str(notes)])
     if agent == "claude":
         argv.extend(options)
+    if model:
+        argv.extend(model.options(agent))
     if brief is not None:
         argv.extend(["--", brief])
     return argv, mode
@@ -518,7 +527,7 @@ def check_finite_access(agent, cwd, planned=None):
         raise Error(f"Cannot verify existing {agent} trust for this Git checkout. {INTERACTIVE_FALLBACK}") from None
 
 
-def finite_command(agent, cwd, planned=None):
+def finite_command(agent, cwd, planned=None, *, model=None):
     server = os.environ.get("REX_SERVER")
     if server and not server.startswith("unix://"):
         raise Error(f"Finite attempts require a local Rex server. {INTERACTIVE_FALLBACK}")
@@ -533,9 +542,11 @@ def finite_command(agent, cwd, planned=None):
     needed = [BYPASS_FLAGS[agent], "codex exec" if agent == "codex" else "--print"]
     if agent == "claude":
         needed.append("--session-id")
+    model_options = model.options(agent, finite=True) if model else []
+    needed.extend(model_options[::2])
     if any(not re.search(r"(?<![\w-])" + re.escape(option) + r"(?![\w-])", help_text) for option in needed):
         raise Error(f"{agent} does not advertise the required finite CLI options. {INTERACTIVE_FALLBACK}")
-    return [cli, flag, BYPASS_FLAGS[agent]]
+    return [cli, flag, BYPASS_FLAGS[agent], *model_options]
 
 
 def pane_root(anchor, owner):
@@ -617,13 +628,15 @@ def chat(agent, resume=None):
                 raise Error("The selected Codex conversation is not in this folder.")
             options.append(resume)
         prompt = None
-    argv, _ = agent_command(agent, prompt, options=options)
+    model = model_policy.load().get((agent, "coordinator"))
+    argv, _ = agent_command(agent, prompt, options=options, model=model)
     coordinator_monitor(os.environ.get("REX_BLOCK"))
     os.execv(argv[0], argv)
 
 
-def open_tab(session, cwd, label, agent, brief, notes=None, options=(), worker_dir=None, exit_file=""):
-    argv, mode = agent_command(agent, brief, notes, options, worker_dir, cwd)
+def open_tab(session, cwd, label, agent, brief, notes=None, options=(), worker_dir=None, exit_file="", *,
+             model=None):
+    argv, mode = agent_command(agent, brief, notes, options, worker_dir, cwd, model=model)
     if agent == "deepseek":
         argv = runtime.interactive(exit_file, str(cwd), *argv, script=runtime.BACKGROUND)
     elif agent == "codex":
@@ -778,6 +791,16 @@ class Project:
         self.file = self.home / "status.json"
         self.plans = self.home / "plans"
         self.load()
+
+    @cached_property
+    def models(self):
+        return model_policy.load()
+
+    def models_for(self, agents):
+        return self.models if any(agent in model_policy.PROVIDERS for agent in agents) else {}
+
+    def model_for(self, agent, role):
+        return self.models_for((agent,)).get((agent, role))
 
     def load(self):
         self.data = json.loads(read(self.file)) if self.file.exists() else {"tasks": {}}
@@ -937,7 +960,13 @@ class Project:
     def free_slots(self, live=None, readings=None):
         return runtime.capacity(self, rex, live if live is not None else live_blocks(), FAILURES, readings)
 
-    def start_agent(self, run, session, name, role, brief, notes, options=(), mode=None, finite=None):
+    def start_agent(self, run, session, name, role, brief, notes, options=(), mode=None, finite=None, *,
+                    model_role):
+        model = self.model_for(run["agent"], model_role)
+        if model:
+            run["requested_model"] = model.model
+            if model.effort:
+                run["requested_effort"] = model.effort
         target = session if finite else runtime.target(rex, session)
         mode = self.launch_mode or mode or "background"
         runtime.prepare(run, target, name, role, mode, notes)
@@ -947,7 +976,7 @@ class Project:
                 argv, run["requested_permissions"] = [*finite, *options, "--", brief], "bypass"
             else:
                 argv, run["requested_permissions"] = agent_command(
-                    run["agent"], brief, notes, options, worker_dir, run["cwd"])
+                    run["agent"], brief, notes, options, worker_dir, run["cwd"], model=model)
             self.save()
             try:
                 runtime.create(rex, run, argv)
@@ -958,7 +987,8 @@ class Project:
         else:
             self.save()
             run.update(open_tab(session, Path(run["cwd"]), f"{name} · {role} · {run['agent']}",
-                                run["agent"], brief, notes, options, worker_dir, run.get("exit_file", "")))
+                                run["agent"], brief, notes, options, worker_dir, run.get("exit_file", ""),
+                                model=model))
 
     def add(self, plan, dry_run=False):
         self.check_target()
@@ -1190,6 +1220,7 @@ class Project:
         if task["state"] != "queued":
             raise Error("Use run --task only for a queued task.")
         if choice:
+            self.models_for((task["agent"],))
             self.check_target()
             row = {key: task[key] for key in ("id", "agent", "goal", "after")}
             known = {k: v for k, v in self.tasks.items() if k != name}
@@ -1202,10 +1233,10 @@ class Project:
             self.save()
         self.run([task])
 
-    def finite_prefix(self, task, agent, planned=None):
+    def finite_prefix(self, task, agent, role, planned=None):
         mode = self.launch_mode or task.get("launch_mode") or "background"
         if os.environ.get("REX_FLOW_FINITE") == "1" and mode == "background" and agent in FINITE_FLAGS:
-            return finite_command(agent, self.root, planned)
+            return finite_command(agent, self.root, planned, model=self.model_for(agent, role))
 
     def check_finite_paths(self, agent, work, notes):
         check_finite_access(agent, work)
@@ -1224,6 +1255,7 @@ class Project:
         if not ready:
             print("No tasks ready. Use status to check dependencies.")
             return
+        self.models_for(task["agent"] for task in ready)
         clean(self.root)
         session = session_id()
         self.prepare_launch()
@@ -1245,7 +1277,7 @@ class Project:
             try:
                 choice = worker_context.select(task, inventory)
                 executable(task["agent"])
-                finite = self.finite_prefix(task, task["agent"], work)
+                finite = self.finite_prefix(task, task["agent"], "worker", work)
                 if finite:
                     destination = runtime.target(rex, session)
                     if (work.resolve() != work or work.exists() or notes.resolve() != notes
@@ -1436,7 +1468,8 @@ class Project:
         task["state"] = "launch-uncertain"
         if not finite:
             self.save()
-        self.start_agent(run, session, name, role, brief, notes, options, task.get("launch_mode"), finite)
+        self.start_agent(run, session, name, role, brief, notes, options, task.get("launch_mode"), finite,
+                         model_role=role)
         task["state"] = "reviewing" if review_sha else "dispatched"
         self.save()
         placement = "finite background" if finite else run["launch_mode"]
@@ -1468,6 +1501,23 @@ class Project:
 
     def retry(self, args):
         t = self.task(args.id)
+        reviewing = args.action == "review"
+        handing_off = args.action == "handoff"
+        pending = t.get("pending_handoff", {})
+        other = "claude" if t["agent"] == "codex" else "codex"
+        role = "reviewer" if reviewing else "worker"
+        default = t["agent"]
+        if reviewing:
+            default = other
+        elif handing_off:
+            default = pending.get("to", other)
+        agent = args.agent or default
+        if not (handing_off and args.cancel or reviewing and args.max_reviews == 0):
+            candidates = [agent]
+            if (handing_off and not args.agent and t["state"] == "launch-uncertain"
+                    and t["attempts"][-1].get("handoff")):
+                candidates.append(t["agent"])
+            self.models_for(candidates)
         runtime.reconcile(self, rex, t["attempts"][-1:], args.checked)
         if t["state"] == "preparing":
             if not (self.work(t) / ".git").is_file() or head(self.work(t)) != t["base"]:
@@ -1475,12 +1525,8 @@ class Project:
             t["state"] = "prepared"
         if t["state"] in ("queued", "merged"):
             raise Error("Use run for queued tasks. Merged tasks are complete.")
-        reviewing = args.action == "review"
-        handing_off = args.action == "handoff"
-        pending = t.get("pending_handoff", {})
         if pending and not handing_off:
             raise Error("Finish the pending handoff or cancel it with handoff ID --cancel first.")
-        other = "claude" if t["agent"] == "codex" else "codex"
         if handing_off and args.cancel:
             t.pop("pending_handoff", None)
             self.save()
@@ -1496,19 +1542,14 @@ class Project:
             if previous.get("handoff"):
                 transfer = Path(previous["handoff"])
         if reviewing:
-            agent = args.agent or other
             if agent == t["agent"]:
                 raise Error("Review requires a different provider from the worker.")
         elif transfer:
             agent = args.agent or t["agent"]
             if agent != t["agent"]:
                 raise Error(f"Recover the interrupted transfer to {t['agent']} first.")
-        elif handing_off:
-            agent = args.agent or pending.get("to", other)
-            if agent == t["agent"]:
-                raise Error(f"{agent} already owns this task. Use resume to keep the same provider.")
-        else:
-            agent = args.agent or t["agent"]
+        elif handing_off and agent == t["agent"]:
+            raise Error(f"{agent} already owns this task. Use resume to keep the same provider.")
         note = "" if reviewing else args.note or pending.get("note", "")
         sha, evidence = self.checked_head(t) if reviewing else (None, None)
         session = session_id()
@@ -1521,7 +1562,7 @@ class Project:
                 raise Error(f"{args.id} has {count} recorded reviewer attempts (limit {args.max_reviews}). "
                             f"Use show {args.id} or status to inspect the task. No new review started.")
         executable(agent)
-        finite = self.finite_prefix(t, agent)
+        finite = self.finite_prefix(t, agent, role)
         previous_worker = worker_context.last_worker(t)
         if (args.action == "resume" and not args.fresh and previous_worker and previous_worker["agent"] == agent
                 and (finite or "finite" in previous_worker)):
@@ -1898,6 +1939,8 @@ class Project:
             print(path)
             return
 
+        agents = (record["agent"],) if record["agent"] else [agent for agent, _ in council.ROLES.values()]
+        self.models_for(agents)
         session = session_id()
         if args.operation == "continue":
             latest = [runs[-1] for runs in record["members"].values() if runs]
@@ -1948,7 +1991,7 @@ class Project:
                        pstack=workflow, started=int(time.time()))
             runs.append(run)
             self.save()
-            self.start_agent(run, session, name, role, brief, notes, mode=record["launch_mode"])
+            self.start_agent(run, session, name, role, brief, notes, mode=record["launch_mode"], model_role="council")
             slots -= 1
             self.save()
             print(f"{name} → {role} · {agent} · {run['launch_mode']} · {work}")
@@ -2079,7 +2122,8 @@ class Project:
                  "If blocked, check saved status and explain the blocker in plain language. "
                  "Handle retries for the user without duplicate launches or dashboard commands. "
                  "No merging, pushing or publishing.\nGoal: " + args.goal)
-        tab = open_tab(session, self.root, "Coordinator · " + args.agent, args.agent, brief, self.plans)
+        tab = open_tab(session, self.root, "Coordinator · " + args.agent, args.agent, brief, self.plans,
+                       model=self.model_for(args.agent, "coordinator"))
         coordinator_monitor(tab["block"])
         print(f"Coordinator opened in background tab {tab['window']}. Requested permissions: {tab['requested_permissions']}.")
         print(f"Plan location: {plan}")
@@ -2292,9 +2336,12 @@ def execute(args):
         if args.dry_run:
             return project.add(plan, True)
         # Reject malformed input before creating state. Recheck for concurrent additions under lock.
-        validate(plan, project.tasks)
+        new = validate(plan, project.tasks)
+        project.models_for(task["agent"] for task in new.values())
         with project.locked():
             return project.add(plan)
+    if args.action == "auto":
+        project.models_for((args.agent,))
     with project.locked():
         if args.action == "auto":
             project.auto(args)
