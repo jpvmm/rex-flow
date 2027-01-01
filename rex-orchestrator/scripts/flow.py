@@ -228,14 +228,24 @@ def pstack(agent, cwd):
     return None
 
 
-def _setup_existing_parent(path):
+def _setup_existing_parent(path, planned_parents):
     for parent in reversed(path.parents):
         try:
             mode = parent.stat().st_mode
         except FileNotFoundError:
-            if parent.is_symlink():
-                raise Error(f"Dangling setup parent symlink: {parent}") from None
-            return parent.parent
+            if not parent.is_symlink():
+                return parent.parent
+            if parent == path.parent:
+                target = parent.parent / parent.readlink()
+                for ancestor in target.parents:
+                    try:
+                        resolved = ancestor.resolve(strict=True) / target.relative_to(ancestor)
+                    except FileNotFoundError:
+                        continue
+                    if resolved in planned_parents:
+                        return planned_parents[resolved]
+                    break
+            raise Error(f"Dangling setup parent symlink: {parent}") from None
         if not stat.S_ISDIR(mode):
             raise Error(f"Setup parent is not a directory: {parent}")
         if not os.access(parent, os.X_OK):
@@ -245,15 +255,14 @@ def _setup_existing_parent(path):
 
 def _setup_link_exists(path, source):
     try:
-        mode = path.lstat().st_mode
+        path.lstat()
     except FileNotFoundError:
         return False
-    if stat.S_ISLNK(mode):
-        try:
-            if path.samefile(source):
-                return True
-        except OSError:
-            pass
+    try:
+        if path.resolve(strict=True) == source.resolve(strict=True):
+            return True
+    except (OSError, RuntimeError):
+        pass
     raise Error(f"Will not replace an existing file: {path}")
 
 
@@ -266,14 +275,17 @@ def setup(args):
         for action in ALIASES:
             links[dest / f"rex-{action}"] = SKILL.parent / "shortcuts" / f"rex-{action}"
     pending = []
+    planned_parents = {}
     for path, source in links.items():
         if not (source.is_file() if source == script else source.is_dir()):
             raise Error(f"Missing or invalid setup source: {source}")
-        parent = _setup_existing_parent(path)
+        parent = _setup_existing_parent(path, planned_parents)
         if parent == path.parent and _setup_link_exists(path, source):
             continue
         if not os.access(parent, os.W_OK):
             raise Error(f"Setup directory is not writable: {parent}")
+        if parent != path.parent:
+            planned_parents[path.parent.resolve()] = parent
         pending.append((path, source))
 
     # Browser downloads can lose the executable bit needed by the launcher symlink.
