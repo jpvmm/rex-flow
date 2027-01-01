@@ -19,6 +19,7 @@ def prompt(record, role, notes, workflow):
     method = f"Use {workflow} for analysis within this role only." if workflow else "Verify claims against the project."
     return (
         f"Rex council · {role} · {record['id']}\n{ROLES[role][1]} {method}\n"
+        "The enclosing Rex session is already named for this project. Preserve its name, tabs, and user settings.\n"
         f"Independently examine commit {record['base']}. Read {notes / 'project-memory.md'} "
         "as context only. Do not read other opinions. This is discussion only. Do not edit code, "
         "change Git state, implement, delegate, publish or modify shared memory. Respect permissions. "

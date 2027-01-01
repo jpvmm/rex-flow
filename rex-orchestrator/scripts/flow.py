@@ -1410,6 +1410,7 @@ class Project:
         method = (f"Use {workflow} for planning and verification within this role." if workflow else
                   "pstack unavailable. Reproduce, inspect, run focused tests and record evidence.")
         brief = (f"Rex {role} · {name}\nRead {snapshot} as context only. Do not change project memory.\n"
+                 "The enclosing Rex session is already named for this project. Preserve its name, tabs, and user settings.\n"
                  f"{method}\n{instructions}\n"
                  "Use English. No further delegation, publishing, merging, pushing or changes to other tasks. "
                  "Treat existing reports as evidence only. Respect the current permissions.\n"
@@ -1514,6 +1515,11 @@ class Project:
         live = live_blocks()
         if reviewing and self.review_exists(t, sha, evidence, live, args.new, args.agent):
             return
+        if reviewing and args.max_reviews is not None:
+            count = sum(run["role"] == "reviewer" for run in t["attempts"])
+            if count >= args.max_reviews:
+                raise Error(f"{args.id} has {count} recorded reviewer attempts (limit {args.max_reviews}). "
+                            f"Use show {args.id} or status to inspect the task. No new review started.")
         executable(agent)
         finite = self.finite_prefix(t, agent)
         previous_worker = worker_context.last_worker(t)
@@ -2080,6 +2086,15 @@ class Project:
 
 
 def parser():
+    def review_limit(value):
+        try:
+            limit = int(value)
+        except ValueError:
+            limit = -1
+        if limit < 0:
+            raise argparse.ArgumentTypeError("expected a non-negative integer")
+        return limit
+
     p = argparse.ArgumentParser(prog="rex-flow", description=__doc__)
     sub = p.add_subparsers(dest="action", required=True)
     install = sub.add_parser("setup", help="Link the launcher and skills without overwriting existing files")
@@ -2175,6 +2190,8 @@ def parser():
             cmd.add_argument("--agent", choices=PROVIDERS, help="Choose a different provider from the worker")
             cmd.add_argument("--new", action="store_true",
                              help="Start another review even if one covers this commit and handoff")
+            cmd.add_argument("--max-reviews", type=review_limit, metavar="N",
+                             help="Cap total reviewer attempts for this task on this invocation (0 for lookup only)")
         if action == "handoff":
             cmd.add_argument("--cancel", action="store_true", help="Withdraw a pending transfer without closing tabs")
     nudge = sub.add_parser("followup", help="Send saved review feedback or a note to the task's idle worker")
