@@ -84,6 +84,33 @@ If the last review approved the current commit and exact handoff, you can explic
 
 If the verdict is missing, stale or negative, leave the branch alone. Use the regression tests below to exercise changed reports without editing a live worker’s files. Merging retains worktrees and branches. A live project also has local state [outside the checkout](workflows.md#local-state).
 
+## Manual regression: correct with tabs open
+
+This uses real provider sessions. Run it only with a Rex Flow version where `rex-flow resume --help` lists `--isolated`. Use a fresh lab from step 1.
+
+1. Tell the coordinator: “Spawn Claude task `calc` to implement `add` in `calculator.py` with a unittest and commit it. Have Codex review it once. Keep all terminals. Then wait for me.”
+2. After both finish, select the **worker** row in Agents and press **Enter**. Type `unsent draft` without pressing Enter. Focus Agents, select the same row and press **Esc** to hide the pane.
+3. Record `git rev-parse rex/calc` and the worker and reviewer block and launch IDs from the task’s attempts in `~/.local/bin/rex-flow status --json`.
+4. Tell the coordinator to run the command below once. The note makes the scenario work with either `APPROVED` or `CHANGES`.
+
+   ```sh
+   ~/.local/bin/rex-flow resume calc --isolated --note 'Add subtract with a unittest. Address any review findings.'
+   ```
+
+5. If the new worker is still busy, ask the coordinator to run the same command again and show the output.
+6. After a new `READY` handoff, check `status --json`, then ask for one Codex review of `calc`.
+
+| Check | Expected result |
+| --- | --- |
+| New attempt | Task `calc` keeps its history and gains one background worker on a new branch and worktree. |
+| Open terminals | The earlier blocks remain. Showing the old worker reveals the draft still unsent. |
+| Earlier work | `rex/calc` still resolves to the recorded commit. |
+| Repeat while busy | It is refused and no extra worker starts. |
+| Approval | The new commit has no approval until the new review returns one. |
+| Review scope | The review covers `add` and `subtract` from the original base. It is the second reviewer attempt. |
+
+If a condition is not met, record the refusal and wait or inspect the named terminal. Do not close agents or send the draft to force a pass.
+
 ## Targeted regression tests
 
 Switch to the **Rex Flow source clone** for both test commands. These tests use disposable Git repositories and simulated Rex terminals. Neither command launches a provider.
