@@ -31,7 +31,7 @@ git clone https://github.com/jpvmm/rex-flow.git ~/rex-flow
 python3 -B ~/rex-flow/rex-orchestrator/scripts/flow.py setup
 ```
 
-Setup links the launcher and eight skills for both providers. Keep this clone in place. Setup leaves existing conflicting files and permission settings alone. From a Rex terminal in your project, run `PYTHONDONTWRITEBYTECODE=1 ~/.local/bin/rex-flow doctor` to check the session and provider setup. See [installation and updates](docs/operations.md#installation-and-updates) for optional pstack support and [refreshing an open conversation](docs/operations.md#already-in-a-conversation).
+Setup links the launcher and eight skills for both providers. Keep this clone in place. Setup leaves existing conflicting files and permission settings alone. From a Rex terminal in your project, run `PYTHONDONTWRITEBYTECODE=1 ~/.local/bin/rex-flow doctor` to check the session and provider setup. To update or roll back, follow [the per-machine guide](docs/updating.md). See also [optional pstack support](docs/operations.md#installation-and-updates) and [refreshing an open conversation](docs/operations.md#already-in-a-conversation).
 
 Check the selected shell with `PYTHONDONTWRITEBYTECODE=1 ~/.local/bin/rex-flow shell`. Rex Flow starts interactive shells, including the Bash 3.2 shipped with macOS. If you use nvm, make sure [your shell startup file](docs/operations.md#bash-and-zsh) puts Node and the provider CLIs on PATH.
 
@@ -83,7 +83,7 @@ Ask “Show my agents here” to add the panel. Delegated work starts from a cle
 
 ## Releases
 
-Rex Flow uses [Semantic Versioning 2.0.0](RELEASING.md#choose-the-version). During initial development (`0.x`), a minor release can include breaking changes. Check the [release notes](https://github.com/jpvmm/rex-flow/releases) before upgrading, or [install a specific version](RELEASING.md#install-a-pinned-tag).
+Rex Flow uses [Semantic Versioning 2.0.0](RELEASING.md#choose-the-version). During initial development (`0.x`), a minor release can include breaking changes. Check the [release notes](https://github.com/jpvmm/rex-flow/releases) before upgrading, then follow [Updating and rollback](docs/updating.md). For a new install, you can [pick a specific version](RELEASING.md#install-a-pinned-tag).
 
 ## Guides
 

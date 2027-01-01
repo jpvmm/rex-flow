@@ -2,8 +2,6 @@
 
 [Home](../README.md) · [Sessions and recovery](operations.md) · [Releases](../RELEASING.md)
 
-## What each machine owns
-
 | Machine | Owns | Loads |
 | --- | --- | --- |
 | Mac running Rex | Its clone, launcher, skill links and `init.lua` | `rex-flow.lua` from the Mac, for shortcuts on every host |
@@ -11,94 +9,102 @@
 
 Updating one machine changes nothing on another. The Mac's Lua calls the launcher on the host that owns the focused session, so aim for the same commit everywhere. There is no cross-host update command and the switch is not atomic.
 
-## Check, update or roll back
+## Before you start
 
-Use one block on each machine, in an ordinary terminal there. With `REF` empty it only checks and changes nothing. With `REF` set to a tag or full commit, it repeats the checks and then switches the clone. Set `clone` if yours is elsewhere, and only to a clone you know is your Rex Flow installation.
+This guide covers a standard clone of a source you trust, linked by `setup`, with no local overrides. Overrides include Git settings, hooks, attributes, ignore rules or replace refs that you added, copied or wrapper launchers, linked worktrees, downloaded archives, and Rex Flow code pasted into `init.lua` instead of a `dofile` line. **If you are unsure, hold.**
+
+**Hold** means stop, keep every file and ask the machine's owner. Do not stash, reset, clean, delete, ignore, remove locks, overwrite or copy settings to get past it. Also hold on backups of these files from an unknown source. Updating needs no permission or trust change.
+
+## 1. Check
+
+Finish or pause dispatches, close the Agents panel and open an ordinary terminal on the machine. These checks do not run the launcher or any code from the clone. Set `clone` to your clone's path and keep the terminal open.
 
 ```sh
-(
-  REF=''
-  clone="$HOME/rex-flow"
-
-  set -eu
-  hold() { echo "HOLD: $*"; exit 1; }
-  launcher="$HOME/.local/bin/rex-flow"
-  script="$clone/rex-orchestrator/scripts/flow.py"
-  command -v rex >/dev/null && rex version || echo "rex: not on PATH"
-  [ -e "$launcher" ] || hold "Rex Flow is not installed at $launcher"
-  python3 -I -B -c 'import os,sys
-a, b = map(os.path.realpath, sys.argv[1:])
-print("launcher:", a)
-sys.exit(a != b)' "$launcher" "$script" || hold "launcher is not from $clone, so its commit is unknown"
-  if env | grep -qE '^GIT_(DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|NAMESPACE|CONFIG[A-Z0-9_]*)='
-  then hold "Git environment overrides are set"; fi
-  cd "$clone"
-  [ -d .git ] && [ "$(git rev-parse --git-dir)" = .git ] || hold "not a standalone clone"
-  for f in HEAD.lock index.lock MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD \
-           rebase-merge rebase-apply sequencer BISECT_LOG; do
-    [ ! -e "$(git rev-parse --git-path "$f")" ] || hold "Git lock or unfinished operation: $f"
-  done
-  flags=$(git ls-files -v)
-  if printf '%s\n' "$flags" | grep -qv '^H '; then hold "some files are hidden from git status or unmerged"; fi
-  changes=$(git --no-optional-locks status --porcelain --untracked-files=all -- . \
-    ':(exclude)rex-orchestrator/scripts/__pycache__/*.pyc')
-  [ -z "$changes" ] || hold "local changes:
-$changes"
-  previous=$(git rev-parse HEAD)
-  echo "commit: $previous"
-  digest=$(cd / && PYTHONDONTWRITEBYTECODE=1 "$launcher" refresh 2>/dev/null) || digest="skills digest: unavailable"
-  printf '%s\n' "$digest" | sed -n 1p
-
-  [ -n "$REF" ] || exit 0
-  target=$(git rev-parse --verify "$REF^{commit}")
-  git checkout --detach --no-overwrite-ignore "$target" ||
-    hold "checkout failed and files may be mixed. Stop here (previous commit $previous)"
-  python3 -B "$script" setup ||
-    hold "setup failed after switching to $target (previous commit $previous)"
-  echo "now at $target, previous commit $previous"
-)
+clone="$HOME/rex-flow"
+readlink "$HOME/.local/bin/rex-flow"
+env | grep -E '^GIT_(DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE|NAMESPACE|CONFIG)'
+git -C "$clone" rev-parse --show-toplevel --git-dir HEAD
+git -C "$clone" config --local --list
 ```
 
-- **Commit** identifies the code. Python's own `__pycache__` files are the only untracked files the check ignores.
-- **`Rex Flow skills DIGEST`** covers the installed skill text, not the runtime or Lua. Older versions have no `refresh` and show `unavailable`.
-- **`rex version`** describes the Rex binary on that machine.
+| Command | Continue only if it prints |
+| --- | --- |
+| `readlink` | Your clone's full path followed by `/rex-orchestrator/scripts/flow.py` |
+| `env` | Nothing |
+| `rev-parse` | Your clone's full path, `.git` and a commit. **Write down the commit.** |
+| `config` | Only what cloning writes: `core.repositoryformatversion`, `filemode`, `bare`, `logallrefupdates`, `ignorecase`, `precomposeunicode`, `remote.origin.*` with your trusted source, and `branch.*` |
 
-After the check passes, `(cd / && PYTHONDONTWRITEBYTECODE=1 ~/.local/bin/rex-flow refresh --since DIGEST)` reports `Unchanged` if the skills match another machine's digest. From the Mac, this reads a running server's API revision, with `HOST` from `rex hosts list`:
+If `readlink` prints nothing, run `ls -l "$HOME/.local/bin/rex-flow"`. No file means [not installed](#missing-install). A regular file is a copy or wrapper. Its version is unknown, whatever commit another clone has, so hold.
+
+When all four match, run these.
+
+```sh
+find "$clone/.git" -name '*.lock' -o -name MERGE_HEAD -o -name CHERRY_PICK_HEAD \
+  -o -name REVERT_HEAD -o -name BISECT_LOG -o -name 'rebase-*' -o -name sequencer \
+  -o -path '*/info/attributes' -o -path '*/hooks/*' ! -name '*.sample'
+git -C "$clone" replace -l
+git -C "$clone" ls-files -v | grep -v '^H '
+git -C "$clone" --no-optional-locks status --porcelain --untracked-files=all --ignored
+```
+
+The first three must print nothing. They find locks (including the current branch's), unfinished operations, local overrides and files hidden from `status`.
+
+In `status`, the only acceptable lines start with `??` or `!!` and name a `rex-orchestrator/scripts/__pycache__/NAME.pyc` file. Python writes these in normal use. **Any other line is a hold**, including a staged cache file such as `A`, an ignored file or a new directory. If you do not know where a cache file came from, hold too. Any error from these commands is also a hold.
+
+To compare machines, note each commit and `rex version`. From the Mac, this reads a running server's API revision. Take `HOST` from `rex hosts list`, or drop `-S "$HOST"` for the Mac.
 
 ```sh
 rex -S "$HOST" --autostart=false api call server.status |
   python3 -I -B -c 'import json,sys; print("server API", json.load(sys.stdin)["api_revision"])'
 ```
 
-## When it holds
+## 2. Update
 
-A hold before the switch changes nothing. Keep the files and ask the machine's owner. Do not stash, reset, clean, delete, remove locks, overwrite or copy settings to get past it. Updating needs no permission or trust change.
+Run the check first. Then fetch, and stop if the fetch fails.
 
-Copied or wrapper launchers, linked worktrees and downloaded archives cannot be verified this way, even if they work. Leave them as they are. Also hold if `init.lua` contains pasted Rex Flow code instead of a `dofile` line (`rex config check` prints its path), or if you find backups of these files and do not know who made them.
+```sh
+git -C "$clone" fetch --tags origin
+```
 
-**If checkout fails**, it may already have written some files, and the launcher link runs them immediately. Do not run `rex-flow` or its shortcuts for that machine, and do not retry or roll back over the mixed files. Keep the output and have the owner inspect the clone.
+Set `REF` to a tag or full commit from the [release notes](https://github.com/jpvmm/rex-flow/releases) or your team. Its code can run as soon as the clone changes, so choose one you trust.
 
-**If setup fails**, the clone is already at `REF`. Keep the conflicting file, then roll back or ask the owner.
+```sh
+REF=''
+git -C "$clone" rev-parse --verify "${REF:?}^{commit}" &&
+git -C "$clone" checkout --detach --no-overwrite-ignore "$REF" &&
+python3 -B "$clone/rex-orchestrator/scripts/flow.py" setup
+```
 
-## Update
+- **`rev-parse` fails.** Nothing changed.
+- **Checkout fails.** It may have written some files, and the launcher link runs them immediately. Do not run `rex-flow` or its shortcuts on that machine. Do not retry or roll back over the mixed files. Keep the output and hold.
+- **Setup fails.** The clone is at `REF` but the install is incomplete. Keep the conflicting file and hold. Rolling back restores the earlier code, but setup stops on the same conflict.
 
-1. Finish or pause dispatches and close the Agents panel. Run the block with `REF` empty.
-2. Run `git -C "$HOME/rex-flow" fetch --tags origin`. Stop if it fails.
-3. Choose a tag or full commit from the [release notes](https://github.com/jpvmm/rex-flow/releases) or your team. Set `REF` and run the block again.
-4. **Write down the previous commit for this machine.** Repeat on the next machine with the same `REF`.
+The clone stays detached, so `git pull` will not move it. Repeat on the next machine with the same `REF`.
 
-For a missing install, follow [Install on macOS](../README.md#install-on-macos) on that machine, then update to `REF` as above. The clone stays detached at `REF`, so `git pull` will not move it.
+### Missing install
 
-## Verify each machine
+Follow [Install on macOS](../README.md#install-on-macos) on that machine, then run the check and update to `REF`.
 
-1. Run the block with `REF` empty. Confirm the commit is the one you chose.
+## 3. Verify the installed code
+
+These steps run code from the clone. Start only after checkout and setup both succeeded on code you trust.
+
+1. Repeat the check. The commit must be the one you chose.
 2. From a Rex terminal in a project, run `PYTHONDONTWRITEBYTECODE=1 ~/.local/bin/rex-flow doctor`.
 3. If you use the shortcuts, run `rex config check` on the Mac, choose **Reload Config**, then try a shortcut in a session on each host.
+
+If the version has `refresh`, you can also compare installed skill text. Set `DIGEST` to another machine's value, or leave it unset to print this one.
+
+```sh
+(cd / && PYTHONDONTWRITEBYTECODE=1 ~/.local/bin/rex-flow refresh --since "${DIGEST-}" | sed -n 1,2p)
+```
+
+`Unchanged` means the skill text matches. It says nothing about the runtime or Lua version.
 
 Open conversations can [refresh their instructions](operations.md#already-in-a-conversation). Running workers keep the brief they started with.
 
 ## Roll back
 
-Set `REF` to the previous commit you wrote down for that machine, known to have worked there, and run the block. No fetch is needed. Then verify. If the Mac's Lua and a host no longer work together, return both to their recorded commits.
+Run the check, then the switch block with `REF` set to the commit you wrote down for that machine, known to have worked there. No fetch is needed. Then verify. If the Mac's Lua and a host no longer work together, return both to their recorded commits.
 
 This restores the code in the clone only. It does not revert project memory, task records, settings or `init.lua`, and setup does not remove links added by a newer version. If the older version cannot read newer records or reports a broken link, stop and keep the files for diagnosis.
