@@ -28,12 +28,12 @@ Use a local Rex session with **Bash or Zsh**, Python 3.9 or newer, Git 2.38 or n
 
 ```sh
 git clone https://github.com/jpvmm/rex-flow.git ~/rex-flow
-python3 ~/rex-flow/rex-orchestrator/scripts/flow.py setup
+python3 -B ~/rex-flow/rex-orchestrator/scripts/flow.py setup
 ```
 
-Setup links the launcher and eight skills for both providers. Keep this clone in place. Setup leaves existing conflicting files and permission settings alone. From a Rex terminal in your project, run `~/.local/bin/rex-flow doctor` to check the session and provider setup. See [installation and updates](docs/operations.md#installation-and-updates) for optional pstack support and [refreshing an open conversation](docs/operations.md#already-in-a-conversation).
+Setup links the launcher and eight skills for both providers. Keep this clone in place. Setup leaves existing conflicting files and permission settings alone. From a Rex terminal in your project, run `PYTHONDONTWRITEBYTECODE=1 ~/.local/bin/rex-flow doctor` to check the session and provider setup. See [installation and updates](docs/operations.md#installation-and-updates) for optional pstack support and [refreshing an open conversation](docs/operations.md#already-in-a-conversation).
 
-Check the selected shell with `~/.local/bin/rex-flow shell`. Rex Flow starts interactive shells, including the Bash 3.2 shipped with macOS. If you use nvm, make sure [your shell startup file](docs/operations.md#bash-and-zsh) puts Node and the provider CLIs on PATH.
+Check the selected shell with `PYTHONDONTWRITEBYTECODE=1 ~/.local/bin/rex-flow shell`. Rex Flow starts interactive shells, including the Bash 3.2 shipped with macOS. If you use nvm, make sure [your shell startup file](docs/operations.md#bash-and-zsh) puts Node and the provider CLIs on PATH.
 
 ### Optional Rex shortcuts
 
