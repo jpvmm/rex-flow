@@ -27,7 +27,7 @@ import runtime
 import controls
 import inventory
 import worker_context
-from project_memory import ProjectMemory, SECTIONS, checkpoint_text, local_file
+from project_memory import ProjectMemory, SECTIONS, checkpoint_text, local_directory, local_file
 
 
 SKILL = Path(__file__).resolve().parents[1]
@@ -37,6 +37,8 @@ BYPASS_FLAGS = {
     "codex": "--dangerously-bypass-approvals-and-sandbox",
     "claude": "--dangerously-skip-permissions",
 }
+FINITE_FLAGS = {"codex": "exec", "claude": "--print"}
+INTERACTIVE_FALLBACK = "Unset REX_FLOW_FINITE to use the interactive provider with its existing permissions."
 # Keep the terminal attached to Codex. On a startup error, let the user read it
 # before Rex removes the tab. Pass the full command as positional arguments.
 CODEX_TAB = r'''
@@ -338,13 +340,14 @@ def trust_roots(cwd):
     return roots
 
 
-def trust_claude(roots):
-    def unique_keys(pairs):
-        obj = dict(pairs)
-        if len(obj) != len(pairs):
-            raise ValueError("duplicate Claude setting")
-        return obj
+def unique_keys(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate Claude setting")
+    return obj
 
+
+def trust_claude(roots):
     if os.environ.get("CLAUDE_CONFIG_DIR"):
         raise ValueError("custom Claude configuration")
     path = Path.home() / ".claude.json"
@@ -425,6 +428,63 @@ def agent_command(agent, brief, notes=None, options=(), worker_dir=None, cwd=Non
     if brief is not None:
         argv.extend(["--", brief])
     return argv, mode
+
+
+def check_finite_access(agent, cwd, planned=None):
+    try:
+        mode = permission_mode()
+    except (Error, OSError, ValueError):
+        mode = None
+    if mode != "bypass":
+        raise Error(f"Finite attempts require an existing explicit unattended permission policy. {INTERACTIVE_FALLBACK}")
+    try:
+        roots = trust_roots(cwd)
+        if not roots:
+            raise ValueError("unverified Git checkout")
+        main = str(roots[0])
+        if agent == "claude":
+            if os.environ.get("CLAUDE_CONFIG_DIR"):
+                raise ValueError("custom Claude configuration")
+            path = local_file(Path.home() / ".claude.json")
+            settings = json.loads(path.read_bytes(), object_pairs_hook=unique_keys)["projects"]
+            key, trusted = "hasTrustDialogAccepted", True
+        else:
+            try:
+                import tomllib
+            except ImportError:
+                raise Error(f"Checking Codex trust for finite attempts requires Python 3.11+. {INTERACTIVE_FALLBACK}") from None
+            home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+            if not home.is_absolute() or home.resolve(strict=True) != home:
+                raise ValueError("unverified Codex configuration directory")
+            path = local_file(home / "config.toml")
+            settings = tomllib.loads(path.read_text(encoding="utf-8"))["projects"]
+            key, trusted = "trust_level", "trusted"
+        scoped = (*roots[1:], planned) if planned is not None else roots[1:]
+        entries = [settings[main][key], *(settings.get(str(root), {}).get(key, trusted) for root in scoped)]
+        if any(type(entry) is not type(trusted) or entry != trusted for entry in entries):
+            raise ValueError("unconfirmed project trust")
+    except (OSError, KeyError, TypeError, AttributeError, ValueError, RuntimeError):
+        raise Error(f"Cannot verify existing {agent} trust for this Git checkout. {INTERACTIVE_FALLBACK}") from None
+
+
+def finite_command(agent, cwd, planned=None):
+    server = os.environ.get("REX_SERVER")
+    if server and not server.startswith("unix://"):
+        raise Error(f"Finite attempts require a local Rex server. {INTERACTIVE_FALLBACK}")
+    check_finite_access(agent, cwd, planned)
+    cli = str(Path(executable(agent)).absolute())
+    flag = FINITE_FLAGS[agent]
+    help_args = ("exec", "--help") if agent == "codex" else ("--help",)
+    try:
+        help_text = command(cli, *help_args, cwd=cwd, timeout=5, stdin="")
+    except FAILURES:
+        help_text = ""
+    needed = [BYPASS_FLAGS[agent], "codex exec" if agent == "codex" else "--print"]
+    if agent == "claude":
+        needed.append("--session-id")
+    if any(not re.search(r"(?<![\w-])" + re.escape(option) + r"(?![\w-])", help_text) for option in needed):
+        raise Error(f"{agent} does not advertise the required finite CLI options. {INTERACTIVE_FALLBACK}")
+    return [cli, flag, BYPASS_FLAGS[agent]]
 
 
 def pane_root(anchor, owner):
@@ -826,14 +886,17 @@ class Project:
     def free_slots(self, live=None, readings=None):
         return runtime.capacity(self, rex, live if live is not None else live_blocks(), FAILURES, readings)
 
-    def start_agent(self, run, session, name, role, brief, notes, options=(), mode=None):
-        target = runtime.target(rex, session)
+    def start_agent(self, run, session, name, role, brief, notes, options=(), mode=None, finite=None):
+        target = session if finite else runtime.target(rex, session)
         mode = self.launch_mode or mode or "background"
         runtime.prepare(run, target, name, role, mode, notes)
         worker_dir = run["cwd"] if role == "worker" else None
         if mode == "background":
-            argv, run["requested_permissions"] = agent_command(
-                run["agent"], brief, notes, options, worker_dir, run["cwd"])
+            if finite:
+                argv, run["requested_permissions"] = [*finite, *options, "--", brief], "bypass"
+            else:
+                argv, run["requested_permissions"] = agent_command(
+                    run["agent"], brief, notes, options, worker_dir, run["cwd"])
             self.save()
             try:
                 runtime.create(rex, run, argv)
@@ -1031,7 +1094,7 @@ class Project:
                 self.bound_report(task, sha, evidence)
                 row["reviewed"] = task["state"] == "merged" or task.get("review") is not None
                 paths = git(self.root, "diff", "--name-only", "-z", task["base"], sha)
-                session = worker_context.conversation(worker, task["id"])
+                session = None if "finite" in worker else worker_context.conversation(worker, task["id"])
                 row.update(available=True, commit=sha, files=paths.rstrip("\0").split("\0") if paths else [],
                            context="fork" if session else "handoff", session_id=session,
                            reason=reason)
@@ -1088,6 +1151,19 @@ class Project:
             self.save()
         self.run([task])
 
+    def finite_prefix(self, task, agent, planned=None):
+        mode = self.launch_mode or task.get("launch_mode") or "background"
+        if os.environ.get("REX_FLOW_FINITE") == "1" and mode == "background" and agent in FINITE_FLAGS:
+            return finite_command(agent, self.root, planned)
+
+    def check_finite_paths(self, agent, work, notes):
+        check_finite_access(agent, work)
+        if (notes.resolve() != notes or not notes.is_dir() or not os.access(notes, os.R_OK | os.W_OK | os.X_OK)
+                or not os.access(work, os.R_OK | os.W_OK | os.X_OK)
+                or not os.access(work.parent, os.W_OK | os.X_OK)):
+            raise Error(f"Finite attempts need an accessible checkout and writable notes. {INTERACTIVE_FALLBACK}")
+        local_file(notes / "handoff.md")
+
     def run(self, candidates=None, inventory=None):
         self.check_target()
         if candidates is None:
@@ -1111,23 +1187,33 @@ class Project:
             if slots <= 0:
                 print(f"{name} stays queued at the concurrency limit. Use run when a slot opens.")
                 continue
+            folder = self.home / name
+            notes, work = folder / "notes", folder / "code"
+            destination = session
             # Only skip failures before creating a worktree or requesting a tab.
             try:
                 choice = worker_context.select(task, inventory)
                 executable(task["agent"])
+                finite = self.finite_prefix(task, task["agent"], work)
+                if finite:
+                    destination = runtime.target(rex, session)
+                    if (work.resolve() != work or work.exists() or notes.resolve() != notes
+                            or (notes.exists() and not os.access(local_directory(notes), os.R_OK | os.W_OK | os.X_OK))):
+                        raise Error(f"Cannot use the finite checkout or notes path. {INTERACTIVE_FALLBACK}")
+                    local_file(notes / "handoff.md")
+                    if choice["mode"] == "fork":
+                        choice.update(mode="handoff", reason=choice["reason"] +
+                                      " Finite launch reuses the verified handoff without forking.")
                 for dep in task["after"]:
                     git(self.root, "merge-base", "--is-ancestor", self.task(dep)["merged"], base)
                 source = sources.get(choice["source"])
                 if source:
                     prior = self.task(source["task"])
                     context = worker_context.continuity(prior, source, self.bound_report(prior, source["commit"]))
-            except (Error, ValueError, OSError) as exc:
+            except FAILURES as exc:
                 print(f"{name} is still queued. {exc}", file=sys.stderr)
                 skipped = True
                 continue
-            folder = self.home / name
-            notes = folder / "notes"
-            work = folder / "code"
             notes.mkdir(parents=True, exist_ok=True)
             branch = "rex/" + name
             task.update(base=base, branch=branch, state="preparing", decision=choice)
@@ -1138,8 +1224,8 @@ class Project:
             if source:
                 local_file(notes / "continuity.md").write_bytes(context.encode("utf-8"))
             (notes / "task.md").write_text(f"# {name}\n\n{task['goal']}\n\nBase: {base}\n")
-            self.launch(task, session, task["agent"], decision=choice,
-                        parent_id=source["session_id"] if source else None)
+            self.launch(task, destination, task["agent"], decision=choice, finite=finite,
+                        parent_id=source["session_id"] if source and choice["mode"] == "fork" else None)
             slots -= 1
         if skipped:
             raise Error("Some tasks are still queued. Check status before retrying.")
@@ -1189,7 +1275,7 @@ class Project:
         return path
 
     def launch(self, task, session, agent, review_sha=None, note="", transfer=None, decision=None, parent_id=None,
-               evidence=None):
+               evidence=None, finite=None):
         name = task["id"]
         folder = self.home / name
         worker_notes = self.notes(task)
@@ -1200,10 +1286,14 @@ class Project:
             dest = Path(tempfile.mkdtemp(prefix=f"review-{attempt}-", dir=folder))
             notes, work = dest / "notes", dest / "code"
             notes.mkdir(parents=True)
-            task["preparing_review"] = str(work)
-            self.save()
+            if not finite:
+                task["preparing_review"] = str(work)
+                self.save()
             git(self.root, "worktree", "add", "--detach", str(work), review_sha)
-            task.pop("preparing_review")
+            if finite:
+                self.check_finite_paths(agent, work, notes)
+            else:
+                task.pop("preparing_review")
             (notes / "handoff.md").write_bytes(evidence)
             output = notes / "review.md"
             instructions = (
@@ -1217,6 +1307,8 @@ class Project:
         else:
             role = "worker"
             work, notes = self.work(task), worker_notes
+            if finite:
+                self.check_finite_paths(agent, work, notes)
             options, conversation = worker_context.launch_options(agent, work, decision["mode"], parent_id)
             if git(work, "symbolic-ref", "--short", "HEAD") != task["branch"]:
                 raise Error("Task checkout changed branches.")
@@ -1273,6 +1365,8 @@ class Project:
                  f"Goal: {task['goal']}\n{note}")
         run = dict(agent=agent, role=role, cwd=str(work), output=str(output),
                    pstack=workflow, started=int(time.time()))
+        if finite:
+            run["finite"] = True
         if review_sha:
             run.update(review_sha=review_sha, handoff_sha256=task["review"]["handoff_sha256"])
         if role == "worker":
@@ -1288,11 +1382,13 @@ class Project:
         (notes / f"brief-{attempt}.md").write_text(brief + "\n")
         task["attempts"].append(run)
         task["state"] = "launch-uncertain"
-        self.save()
-        self.start_agent(run, session, name, role, brief, notes, options, task.get("launch_mode"))
+        if not finite:
+            self.save()
+        self.start_agent(run, session, name, role, brief, notes, options, task.get("launch_mode"), finite)
         task["state"] = "reviewing" if review_sha else "dispatched"
         self.save()
-        print(f"{name} → {agent} {role} · {run['launch_mode']} · {workflow or 'verification fallback'} · {work}")
+        placement = "finite background" if finite else run["launch_mode"]
+        print(f"{name} → {agent} {role} · {placement} · {workflow or 'verification fallback'} · {work}")
 
     def retry_context(self, task, agent, fresh):
         previous = worker_context.last_worker(task)
@@ -1368,6 +1464,13 @@ class Project:
         if reviewing and self.review_exists(t, sha, evidence, live, args.new, args.agent):
             return
         executable(agent)
+        finite = self.finite_prefix(t, agent)
+        previous_worker = worker_context.last_worker(t)
+        if (args.action == "resume" and not args.fresh and previous_worker and previous_worker["agent"] == agent
+                and (finite or "finite" in previous_worker)):
+            raise Error(f"Finite conversations use saved notes for recovery. Use resume {args.id} --fresh.")
+        if finite:
+            session = runtime.target(rex, session)
         # One status reading per terminal decides both capacity and whether earlier reviewers are quiet.
         readings = {}
         slots = self.free_slots(live, readings)
@@ -1392,10 +1495,11 @@ class Project:
             raise Error("Concurrency limit reached. Retry when a slot opens.")
         self.prepare_launch()
         if reviewing:
-            self.launch(t, session, agent, sha, evidence=evidence)
+            self.launch(t, session, agent, sha, evidence=evidence, finite=finite)
         else:
             decision, parent_id = self.retry_context(t, agent, handing_off or args.fresh)
-            self.launch(t, session, agent, note=note, transfer=transfer, decision=decision, parent_id=parent_id)
+            self.launch(t, session, agent, note=note, transfer=transfer, decision=decision, parent_id=parent_id,
+                        finite=finite)
 
     def review_exists(self, t, sha, evidence, live, new, requested):
         """Answer a repeated request with the intact review that already covers this commit and handoff."""
@@ -1559,6 +1663,8 @@ class Project:
         name, worker = t["id"], worker_context.last_worker(t)
         if not worker:
             raise Error("This task has no worker attempt. Use run for queued tasks.")
+        if not args.cancel and "finite" in worker:
+            raise Error(f"Follow-up cannot type into a finite worker. Confirm closure and use resume {name} --fresh.")
         if not args.cancel and worker.get("agent") not in tuple(HOSTS):
             raise Error("Follow-up requires Codex or Claude. DeepSeek is headless. "
                         f"Wait for exit and use resume {name} --note instead.")
