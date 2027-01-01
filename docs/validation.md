@@ -31,6 +31,10 @@ The launcher assumes its local data directory belongs to the user. Someone able 
 
 [Runtime capacity](../rex-orchestrator/scripts/runtime.py) and the earlier reviewer check share one status reading per terminal for a review decision. A spare slot does not compensate for a reviewer with a busy child. Unreadable status keeps the slot occupied.
 
+## Review attempt limit
+
+Use `rex-flow review ID --max-reviews 3` to cap recorded reviewer attempts for the task on that invocation. Replacements, provider switches, and failed or uncertain attempts count. Use the narrower limit when the request allows fewer reviews. The option accepts `0` for lookup only. At the coordinator's cap, use only `rex-flow status` or `rex-flow show ID` to inspect reviews.
+
 ## Observed Rex 1.0.1 replies
 
 These observations describe one worker pane on Rex 1.0.1. Future versions and provider layouts may differ.
