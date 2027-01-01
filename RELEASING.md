@@ -24,6 +24,27 @@ The Git tag adds a `v` prefix to the version. Rex Flow accepts `vMAJOR.MINOR.PAT
 
 The [local draft script](scripts/draft-release.sh) checks the tag format and ancestry. It marks candidates as pre-releases. Maintainers choose the version bump.
 
+## Check changes that touch Rex
+
+Before tagging, work through the items that apply when a change calls Rex, edits `rex-flow.lua` or interprets terminal state. Note the Rex version and host beside each result.
+
+1. **Reuse Rex first.** Rex already runs detached blocks, waits for a child to exit, streams events and reports program activity. Compare the change with the official [CLI](https://www.superlogical.com/rex/docs/reference/cli), [API](https://www.superlogical.com/rex/docs/reference/api), [Lua](https://www.superlogical.com/rex/docs/reference/lua) and [program status](https://www.superlogical.com/rex/docs/build/program-status) pages.
+2. **Check the local client and server.** `rex version` and `rex COMMAND --help` describe the client. The other commands below ask the connected server. If the docs differ, follow the help and `describe` output.
+
+   ```sh
+   rex version
+   rex --autostart=false whoami
+   rex --autostart=false api list
+   rex --autostart=false api describe METHOD
+   ```
+
+3. **Check the host that owns the session.** Repeat the server commands with `rex -S HOST`, using the full host label, and confirm the server that `whoami` names. An unreachable `REX_SERVER` address can fall back to the local server without an error.
+4. **Try shortcuts from local and remote sessions.** Lua `rex.exec` runs on the Mac even when the focused session is remote. Session commands need `host_exec` in [rex-flow.lua](rex-flow.lua). See [remote setup](README.md#optional-rex-shortcuts).
+5. **Test without Rex.** The [regression tests](docs/testing.md#targeted-regression-tests) simulate Rex, so a pass says nothing about a live host. Confirm that `rex-flow status --offline --json` still reads saved records.
+6. **State the gaps.** If a host lacks a method, test the fallback or the error. List every host you did not check as untested. A version number or a local result does not cover it.
+7. **Protect trust settings.** Test [repository trust](docs/operations.md#repository-trust) with a disposable `HOME` and a fake provider. Unset `GIT_DIR`, `GIT_WORK_TREE` and `GIT_COMMON_DIR` first, because Rex Flow skips automatic trust when any of them is set.
+8. **Require Git evidence.** Queued terminal input, an activity status and a zero exit code do not prove a finished turn or an approval. Check the full commit ID, handoff and verdict against [evidence during integration](docs/validation.md#evidence-during-integration).
+
 ## Test locally and tag
 
 Use a clean checkout of the commit already pushed to `main`. Stop if a command fails, the checkout has local edits or HEAD differs from origin/main.
