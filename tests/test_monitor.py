@@ -69,6 +69,38 @@ class MonitorTests(unittest.TestCase):
             self.assertEqual(flow.Project.monitored_agents(project, "here")[0].state, "error")
             self.assertEqual(flow.Project.monitored_agents(project, "here")[0].state, "unknown")
 
+    def test_attempts_sharing_a_block_use_one_status_reply_each_refresh(self):
+        project = Mock(councils={}, tasks={"build": {"id": "build", "attempts": [
+            {"block": "one", "launch_id": "first", "agent": "codex", "role": "worker"},
+            {"block": "one", "launch_id": "second", "agent": "codex", "role": "worker"},
+        ]}})
+        blocks = '{"blocks":[{"block_id":"one","placement":"detached"}]}'
+        with patch.object(flow, "rex", side_effect=[
+            blocks, '{"records":[{"app":"codex","state":"working"}]}',
+            blocks, flow.Error("status unavailable"),
+            blocks, '{"records":[{"app":"codex","state":"blocked"}]}',
+        ]) as rex:
+            for state in ("working", "unknown", "blocked"):
+                rows = flow.Project.monitored_agents(project, "here")
+                self.assertEqual([(a.key, a.state, a.placement) for a in rows], [
+                    ("second", state, "detached"), ("first", state, "detached"),
+                ])
+            self.assertEqual(rex.call_count, 6)
+
+    def test_headless_exit_without_receipt_uses_rex_process(self):
+        project = Mock(councils={}, tasks={"build": {"id": "build", "attempts": [
+            {"block": "one", "agent": "deepseek", "role": "worker", "rex_session": "here"},
+        ]}})
+        blocks = '{"blocks":[{"block_id":"one","placement":"placed"}]}'
+        for process, expected in [(None, "working"), ({"exit_code": 0}, "closed"),
+                                  ({"exit_code": -1}, "error"), ({}, "unknown")]:
+            with self.subTest(process=process), patch.object(flow, "rex", side_effect=[
+                blocks, json.dumps({"last_exit": process}),
+            ]) as rex:
+                row, = flow.Project.monitored_agents(project, "here")
+                self.assertEqual((row.placement, row.state), ("placed", expected))
+                rex.assert_called_with("block", "call", "-b", "one", "process")
+
     def test_compact_and_wide_displays(self):
         agents = [monitor.Agent("build", "worker", "claude", "working", "10:11:12")] * 15
         for height, width in ((9, 24), (12, 40), (24, 80), (48, 120)):

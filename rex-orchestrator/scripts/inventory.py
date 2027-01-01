@@ -145,6 +145,18 @@ def managed(project, session, rex, errors):
     live = runtime.blocks(rex, session)
     result, seen, all_blocks = [], set(), None
     latest = set()
+    replies = {}
+
+    def terminal(block, method):
+        key = block, method
+        if key not in replies:
+            replies[key] = None
+            try:
+                replies[key] = json.loads(rex("block", "call", "-b", block, method))
+            except errors:
+                pass
+        return replies[key]
+
     for name, role, run in reversed(list(runtime.attempts(project))):
         block = run.get("block", "")
         identity = run.get("launch_id") or block
@@ -171,9 +183,16 @@ def managed(project, session, rex, errors):
                 stamp = Path(run["exit_file"]).stat().st_mtime if run.get("exit_file") else started
                 state = "error" if code else "closed"
             elif pane and run["agent"] == "deepseek":
-                state = "working"
+                data = terminal(block, "process")
+                state = "unknown"
+                if isinstance(data, dict):
+                    last_exit = data.get("last_exit")
+                    if last_exit is None and ("last_exit" in data or isinstance(data.get("foreground"), dict)):
+                        state = "working"
+                    elif isinstance(last_exit, dict) and type(last_exit.get("exit_code")) is int:
+                        state = "error" if last_exit["exit_code"] else "closed"
             elif pane:
-                data = json.loads(rex("block", "call", "-b", block, "program_status"))
+                data = terminal(block, "program_status")
                 state, when = activity(records(data), run["agent"])
                 stamp = when or started
                 if state == "unknown" and run.get("launch_mode") == "background":

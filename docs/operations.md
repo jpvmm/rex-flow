@@ -2,7 +2,15 @@
 
 [Home](../README.md) · [Workflows](workflows.md) · [Reviews](reviews.md) · [Test the setup](testing.md)
 
-Use the Orchestrator for decisions and the **Agents** split for visibility. A **session** groups tabs, a tab can contain several terminal **panes**, and a managed agent can run in a Rex terminal without a visible pane. Showing or hiding that terminal changes its position. It keeps its process and conversation.
+Start with Rex **Activity** for live progress. Choose **Toggle Activity** to open it. Use the Orchestrator for project decisions and the optional **Agents** split for task controls and history.
+
+| View | What it covers |
+| --- | --- |
+| Rex **Activity** | Live status reported by programs in Rex terminals, including reported blockers. Coverage depends on what the program reports and what the client shows. Use **Agents** to identify a specific detached Rex Flow attempt or inspect a terminal with missing status. Work outside Rex has no Rex terminal status. |
+| **Agents** split | Managed workers, reviewers, and council members for this project and Rex session, including detached terminals. Show or hide a managed terminal, inspect output for a blocker, or retry an eligible closed worker or reviewer. The panel keeps recent activity history and shows a read-only snapshot of discoverable external agents. |
+| **Project Dashboard** (`rex-flow board`) | Project tasks, dependencies, council progress, and saved handoff or review evidence. Live terminal presence includes detached managed work when Rex is available. Use the project commands for actions such as `attach`, `resume`, and `review`. Press Enter to refresh. |
+
+A **session** groups tabs, and a tab can contain several terminal **panes**. Showing or hiding a detached terminal changes its placement and keeps its process and conversation. A Rex status or exit does not establish message receipt or approval. Check project evidence through the Orchestrator.
 
 ## Installation and updates
 
@@ -81,7 +89,7 @@ Press these keys **with the Agents pane focused**. Letter case matters for `r` a
 | Enter | Show a background terminal below the monitor or focus its existing pane. |
 | Esc | In output view, return to the list. In the list, hide the selected background terminal attached from this monitor. |
 | `l` or `L` | Inspect a snapshot of the selected terminal’s recent output. |
-| `r` | Refresh the monitor. |
+| `r` | Refresh managed state and rescan for external agents. |
 | `R` (Shift+R) | Request another attempt for the latest confirmed closed worker or reviewer. Resuming a reviewer requests a new review. |
 | `x` or `X` | Request termination of the selected managed background process. |
 | `h` or `H` | Toggle history, including older completions. |
@@ -91,11 +99,11 @@ In output view, any key returns to the list. For resume and stop, confirm with *
 
 ### What the panel can see
 
-The panel scopes Rex Flow terminals to this project and Rex session. It also lists native Claude background sessions and Codex child threads from this checkout and known worktrees, including sessions started outside Rex. Native entries are read-only. The Claude adapter uses the restricted local agents CLI. The Codex adapter checks the local read-only thread index and bounded lifecycle records. Missing or incompatible provider metadata can limit discovery. An open conversation alone does not prove the agent is working.
+The panel looks for Claude background sessions and Codex child threads in this checkout and known worktrees, including work started outside Rex. It scans when the panel opens and when you press `r`. External rows and discovery warnings reflect the last scan. The scan runs alongside managed updates. Use the original provider to control external agents. Missing or incompatible provider metadata can limit discovery.
 
-Rex events wake the monitor. It also checks managed state about every four seconds and native sources about every ten seconds. After five minutes, completed entries move into history. When nothing is active, the panel shows recent completions. A private per-session history stores up to 256 changes in agent metadata. A completion or an exit never counts as approval. If a provider has no status after 25 seconds, inspect its terminal for startup or permission prompts.
+Rex events wake the monitor. A managed-state check about every four seconds also covers missed events and changes to local records. After five minutes, completed entries move into history. When nothing is active, the panel shows recent completions. A private per-session history stores up to 256 changes in agent metadata. If a background provider shows **Inspect** after 25 seconds without status, open its terminal to check for startup or permission prompts.
 
-Use `rex-flow monitor --json` or the `activity` field of `rex-flow status --json` for a snapshot. `rex-flow status --offline --json` reads saved state without contacting providers. `rex-flow agents --json` lists managed worker context for reuse and excludes native sessions and reviewer rows. A native entry has no Rex Flow branch or managed handoff. Use the original provider for controls.
+Run `rex-flow monitor --json` or read the `activity` field of `rex-flow status --json` for a fresh snapshot, including external discovery. `rex-flow status --offline --json` reads saved state without contacting providers. `rex-flow agents --json` lists managed worker context for reuse and excludes external sessions and reviewer rows.
 
 ### Identify the exact worker
 
