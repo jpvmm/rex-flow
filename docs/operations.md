@@ -18,13 +18,11 @@ Follow [Install on macOS](../README.md#install-on-macos) first. Setup links `~/.
 
 To include the optional [pstack port](https://github.com/mbokinala/pstack), run `python3 ~/rex-flow/rex-orchestrator/scripts/flow.py setup --with-pstack`. This needs Node.js 22+ and npx. It installs the full bundle globally for providers missing the poteto-mode skill. Without it, workers receive explicit testing and evidence instructions.
 
-For an installation linked to the clone in the README, check `git -C ~/rex-flow status -sb` and preserve any local edits before updating.
+On each machine that runs Rex Flow, find the active launcher with `command -v rex-flow`, or check `~/.local/bin/rex-flow` if it is outside your PATH. Follow the launcher link to its checkout and check the Git status there. Stop if the checkout, its Git state, or the intended update target is unclear. Preserve local changes and commits before updating.
 
-```sh
-git -C ~/rex-flow pull --ff-only
-```
+A clean branch checkout with a known upstream can use `git pull --ff-only`. To update a pinned detached checkout, verify the intended tag or commit and check out its full commit ID in detached mode. For tagged releases, see [Install a pinned tag](../RELEASING.md#install-a-pinned-tag).
 
-A custom installation may point to a separate copy. Check `ls -l ~/.local/bin/rex-flow` to locate the active launcher. Choose **Reload Config** after changing the Lua bindings. The next CLI invocation uses the installed Python files.
+Choose **Reload Config** after changing the Lua bindings. The next CLI invocation uses the installed Python files.
 
 ### Bash and Zsh
 
