@@ -4,7 +4,7 @@
 
 > Have Codex review Claude’s login fix. If there are findings, send them to the original worker. Review the corrected commit once, then stop. Keep the terminals open and leave the branch unmerged.
 
-Give the coordinator a stopping point. A limit such as “at most two new reviews” is an instruction to the coordinator. The CLI has no automatic round limit. The following examples use the task ID `login`. Replace it with your task ID or describe the task in chat.
+The coordinator reviews and verifies every delivery, counts each reviewer launch including replacements and stops at three per delivery. By then it reproduces disputed findings and records its decision. That decision is not an approval, so `merge` still requires `APPROVED`. A tighter limit such as “at most two new reviews” wins. These are instructions to the coordinator. The CLI has no automatic round limit. Uncommitted direct work cannot use `review` and is reported as self-reviewed. The following examples use the task ID `login`. Replace it with your task ID or describe the task in chat.
 
 ## Know what was approved
 
@@ -34,10 +34,12 @@ Check the attempt, launch ID, block and session named in the refusal. Ask “Whi
 
 | Situation | Command | Result |
 | --- | --- | --- |
-| Review finished and the original worker is waiting | `rex-flow followup login` | Saves the review feedback and points the original worker to it. |
-| Extra instructions, with or without a completed review | `rex-flow followup login --note 'Add a test for expired sessions.'` | Saves the note and includes available completed feedback. |
-| The task’s earlier terminals have closed | `rex-flow resume login` | Starts another attempt using the existing task checkout and available context. |
+| The task’s earlier terminals have closed | `rex-flow resume login --note 'Add a test for expired sessions.'` | Starts another attempt with the review findings, the note, the existing checkout and available context. |
+| Review finished and the original worker is still open and idle | `rex-flow followup login` | Saves the review feedback and points the original worker to it. |
+| Extra instructions for that open worker, with or without a completed review | `rex-flow followup login --note 'Add a test for expired sessions.'` | Saves the note and includes available completed feedback. |
 | Another provider should take over | `rex-flow handoff login --to codex` | Requests a [provider transfer](workflows.md#switch-providers). |
+
+Resuming after confirmed closure is the dependable route. Terminals do not necessarily close when work finishes. A follow-up is a best-effort convenience that types into a terminal. The coordinator does not retry a refused or unconfirmed one.
 
 A follow-up uses the **existing** worker, terminal, branch and worktree. The launcher saves `followup-N-review.md` and/or `followup-N.md` in the worker’s notes, then types one line pointing to those files. Numbers are unique across task attempts. Existing files stay intact.
 

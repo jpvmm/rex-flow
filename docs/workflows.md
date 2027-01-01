@@ -24,6 +24,10 @@ The coordinator supplies its assessment to `rex-flow decide --json`. This read-o
 
 The Orchestrator is the coordinator for the current conversation. `rex-flow auto 'GOAL'` opens a **new** coordinator tab. In a conversation that already has an Orchestrator, just give it the next goal.
 
+## Standing defaults
+
+Every coordinator follows the same defaults from the [coordinator skill](../rex-orchestrator/SKILL.md#standing-defaults). You do not need to repeat them. It plans and verifies each item, checks native Rex features first, briefs every role with references and acceptance criteria and runs useful independent work in parallel. It prefers a lower-cost capable implementer and a strong reviewer on a different model and provider, without guessing prices. It handles low-risk issues itself and groups high-risk decisions. Your explicit choices and tighter limits win.
+
 ## Choose the right form of reuse
 
 Before assigning a task, the coordinator compares worker goals, changed files, progress and available context. Ask “Why did you choose this worker?” to see the decision.
@@ -31,7 +35,7 @@ Before assigning a task, the coordinator compares worker goals, changed files, p
 | Situation | Ask the coordinator | Operation |
 | --- | --- | --- |
 | Worker is busy on this task | “Check its progress and wait.” | Inspect the current attempt. |
-| Same task and open idle worker | “Send the test failure to the original worker.” | [Follow up](reviews.md#send-work-back-to-the-same-agent) on the same terminal. |
+| Same task and open idle worker | “Send the test failure to the original worker.” | One guarded [follow-up](reviews.md#send-work-back-to-the-same-agent) on the same terminal. It may refuse. |
 | Same task after all its earlier terminals have closed | “Resume the login fix from its notes and current checkout.” | `resume login` reopens an identifiable conversation when possible. `--fresh` starts a new conversation on the same task. |
 | Related task needing prior knowledge | “Use the login worker’s context to investigate logout.” | `spawn logout codex 'Investigate logout' --reuse-from login` creates a separate task. The source must match the provider. |
 | New task needing the other change’s code | “Wait until login is merged before starting the form.” | Declare `after` in a plan. |
