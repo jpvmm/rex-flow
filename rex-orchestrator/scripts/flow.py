@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -227,26 +228,76 @@ def pstack(agent, cwd):
     return None
 
 
+def _setup_existing_parent(path, planned_parents):
+    for parent in reversed(path.parents):
+        try:
+            mode = parent.stat().st_mode
+        except FileNotFoundError:
+            if not parent.is_symlink():
+                return parent.parent
+            if parent == path.parent:
+                target = parent.parent / parent.readlink()
+                for ancestor in target.parents:
+                    try:
+                        resolved = ancestor.resolve(strict=True) / target.relative_to(ancestor)
+                    except FileNotFoundError:
+                        continue
+                    if resolved in planned_parents:
+                        return planned_parents[resolved]
+                    break
+            raise Error(f"Dangling setup parent symlink: {parent}") from None
+        if not stat.S_ISDIR(mode):
+            raise Error(f"Setup parent is not a directory: {parent}")
+        if not os.access(parent, os.X_OK):
+            raise Error(f"Cannot search setup directory: {parent}")
+    return path.parent
+
+
+def _setup_link_exists(path, source):
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    try:
+        if path.resolve(strict=True) == source.resolve(strict=True):
+            return True
+    except (OSError, RuntimeError):
+        pass
+    raise Error(f"Will not replace an existing file: {path}")
+
+
 def setup(args):
-    links = {Path.home() / ".local/bin/rex-flow": Path(__file__).resolve()}
+    script = Path(__file__).resolve()
+    links = {Path.home() / ".local/bin/rex-flow": script}
     for agent in HOSTS:
         dest = skill_dir(agent)
         links[dest / SKILL.name] = SKILL
         for action in ALIASES:
             links[dest / f"rex-{action}"] = SKILL.parent / "shortcuts" / f"rex-{action}"
+    pending = []
+    planned_parents = {}
     for path, source in links.items():
-        if not source.exists():
-            raise Error(f"Missing setup source: {source}")
-        if os.path.lexists(path) and path.resolve() != source:
-            raise Error(f"Will not replace an existing file: {path}")
+        if not (source.is_file() if source == script else source.is_dir()):
+            raise Error(f"Missing or invalid setup source: {source}")
+        parent = _setup_existing_parent(path, planned_parents)
+        if parent == path.parent and _setup_link_exists(path, source):
+            continue
+        if not os.access(parent, os.W_OK):
+            raise Error(f"Setup directory is not writable: {parent}")
+        if parent != path.parent:
+            planned_parents[path.parent.resolve()] = parent
+        pending.append((path, source))
+
     # Browser downloads can lose the executable bit needed by the launcher symlink.
-    script = Path(__file__).resolve()
     if not os.access(script, os.X_OK):
         script.chmod(script.stat().st_mode | 0o100)
-    for path, source in links.items():
-        if not path.exists():
-            path.parent.mkdir(parents=True, exist_ok=True)
+    for path, source in pending:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
             path.symlink_to(source)
+        except FileExistsError:
+            if not _setup_link_exists(path, source):
+                raise
     print("Linked rex-flow and the Rex skills for Codex and Claude Code.")
     if args.with_pstack:
         missing = [agent for agent in HOSTS if not (skill_dir(agent) / "poteto-mode/SKILL.md").is_file()]
