@@ -50,6 +50,7 @@ rex = {
   },
   ui = {
     pick = function(picker)
+      assert(#picker.items <= 2000, "picker exceeded Rex's row limit")
       local step = table.remove(fixture.picks, 1)
       assert(step, "unexpected picker " .. picker.title)
       local id = step(picker)
@@ -110,7 +111,9 @@ for _, ctx in ipairs{ local_ctx, remote_ctx } do
         equal(p.title, "New terminal session · ~")
         lacks(p, hidden)
         has(p, link, "café 100% $ work  ›")
-        equal(p.items[4].id, link)
+        equal(p.items[3].title, "Go to folder…")
+        equal(p.items[5].title, "Show hidden folders")
+        equal(p.items[6].id, link)
         return "toggle"
       end,
       function(p) return hidden end,
@@ -136,34 +139,152 @@ for _, ctx in ipairs{ local_ctx, remote_ctx } do
   equal(fixture.session.label, "café 100% $ work")
 end
 
+for _, ctx in ipairs{ local_ctx, remote_ctx } do
+  local home = ctx.server and "/srv/jump" or "/Users/jump"
+  local hidden = home .. "/.hidden work"
+  local literal = "/mnt/.Archive/café %20 $HOME $(literal) * "
+  local entries = {}
+  for i = 1, 20 do entries[#entries + 1] = { name = ("project-%02d"):format(i) } end
+  for i = 1, 19 do entries[#entries + 1] = { name = (".project-%02d"):format(i) } end
+  local inputs = { false, "relative", "/denied", "/missing", "/file", "/offline", "~/.hidden work", literal }
+  if ctx.server then inputs[#inputs + 1] = "~" end
+  local heading = ctx.server and "New Codex session" or "New terminal session"
+  run({
+    key = ctx.server and "ctrl+cmd+n" or "cmd+n", ctx = ctx,
+    list = function(args)
+      equal(args.prefix, nil)
+      if args.path == "~" or args.path == home then return listing(home, home, entries) end
+      if args.path == "/denied" then return listing(home, args.path, nil, "denied") end
+      if args.path == "/missing" then return listing(home, args.path, nil, "missing") end
+      if args.path == "/file" then return listing(home, args.path, nil, "not_dir") end
+      if args.path == "/offline" then return nil, "Could not reach terminal" end
+      if args.path == "~/.hidden work" or args.path == hidden then
+        return listing(home, hidden, { { name = ".child" } })
+      end
+      equal(args.path, literal)
+      return listing(home, literal, { { name = ".child" } })
+    end,
+    picks = {
+      function(p)
+        equal(p.title, heading .. " · ~")
+        has(p, home .. "/project-20")
+        lacks(p, home .. "/.project-19")
+        equal(p.items[5].title, "Show hidden folders")
+        return "toggle"
+      end,
+      function(p)
+        equal(#p.items, 44)
+        has(p, home .. "/.project-19")
+        return "toggle"
+      end,
+      function(p)
+        lacks(p, home .. "/.project-19")
+        return "goto"
+      end,
+      function(p)
+        equal(p.title, heading .. " · ~")
+        return "goto"
+      end,
+      function(p)
+        equal(p.title, "Enter an absolute path or a path starting with ~/ · ~")
+        return "goto"
+      end,
+      function(p)
+        equal(p.title, "Access denied · ~")
+        return "goto"
+      end,
+      function(p)
+        equal(p.title, "Folder missing · ~")
+        return "goto"
+      end,
+      function(p)
+        equal(p.title, "Not a folder · ~")
+        return "goto"
+      end,
+      function(p)
+        equal(p.title, "Could not reach terminal · ~")
+        has(p, home .. "/project-20")
+        return "goto"
+      end,
+      function(p)
+        equal(has(p, "open").subtitle, "~/.hidden work")
+        lacks(p, hidden .. "/.child")
+        return "toggle"
+      end,
+      function(p)
+        has(p, hidden .. "/.child")
+        return "goto"
+      end,
+      function(p)
+        equal(has(p, "open").subtitle, literal)
+        has(p, literal .. "/.child")
+        has(p, "toggle", "Hide hidden folders")
+        if not ctx.server then return "open" end
+        return "goto"
+      end,
+      ctx.server and function(p)
+        equal(has(p, "open").subtitle, "~")
+        has(p, home .. "/.project-19")
+      end,
+    },
+    input = function(prompt)
+      equal(prompt.title, "Go to folder")
+      equal(prompt.confirm, "Browse")
+      assert(#inputs > 0)
+      return table.remove(inputs, 1) or nil
+    end,
+  }, not ctx.server and literal or nil)
+  equal(#inputs, 0)
+end
+
 do
   local home = "/srv/large"
   local target = home .. "/café room"
+  local entries = { { name = "z-cutoff" }, { name = "café room" } }
+  for i = 1, 1993 do entries[#entries + 1] = { name = ("c-%04d"):format(i) } end
   local prefixes = { { "", "c" }, { "c", "café " }, { "café ", "" }, { "", "café " } }
   run({
     ctx = remote_ctx,
     list = function(args)
+      if args.path == "/missing" then
+        equal(args.prefix, nil)
+        return listing(home, args.path, nil, "missing")
+      end
       if args.path == target then
         equal(args.prefix, nil)
         return listing(home, target, {})
       end
       assert(args.path == "~" or args.path == home, args.path)
-      if args.prefix == "café " then return listing(home, home, { { name = "café room" } }) end
-      assert(args.prefix == nil or args.prefix == "c", tostring(args.prefix))
-      return listing(home, home, { { name = "cutoff" } }, "ok", true)
+      local matches, truncated = {}, false
+      for _, entry in ipairs(entries) do
+        if not args.prefix or entry.name:sub(1, #args.prefix) == args.prefix then
+          if #matches == (args.limit or 2000) then
+            truncated = true
+            break
+          end
+          matches[#matches + 1] = entry
+        end
+      end
+      return listing(home, home, matches, "ok", truncated)
     end,
     picks = {
       function(p)
         assert(p.title:find("Too many folders", 1, true))
-        lacks(p, home .. "/cutoff")
+        lacks(p, home .. "/z-cutoff")
         return "filter"
       end,
       function(p)
-        lacks(p, home .. "/cutoff")
+        equal(#p.items, 2000)
         equal(has(p, "filter").subtitle, "c")
         return "filter"
       end,
       function(p)
+        has(p, target)
+        return "goto"
+      end,
+      function(p)
+        equal(p.title, "Folder missing · ~")
+        equal(has(p, "filter").subtitle, "café ")
         has(p, target)
         return "filter"
       end,
@@ -175,6 +296,7 @@ do
       function(p) return "open" end,
     },
     input = function(prompt)
+      if prompt.title == "Go to folder" then return "/missing" end
       local change = table.remove(prefixes, 1)
       equal(prompt.value, change[1])
       return change[2]
@@ -236,13 +358,14 @@ for _, ctx in ipairs{ {}, local_ctx } do
   local home = os.getenv("HOME") or "/"
   local prefix = home == "/" and "/" or home .. "/"
   local target = prefix .. "legacy name"
+  local jump = prefix .. ".legacy $(literal)"
   run({
     ctx = ctx,
     list = ctx.block_id and function() return nil, "method_not_found" end,
     exec = function(argv)
       equal(argv[1], "/bin/sh")
       equal(argv[4], "rex-folders")
-      assert(argv[5] == prefix or argv[5] == target .. "/", argv[5])
+      assert(argv[5] == prefix or argv[5] == target .. "/" or argv[5] == jump .. "/", argv[5])
       equal(argv[6], "hide")
       return { ok = true, stdout = argv[5] == prefix and target .. "\0" or "" }
     end,
@@ -253,10 +376,42 @@ for _, ctx in ipairs{ {}, local_ctx } do
       end,
       function(p)
         equal(has(p, "open").subtitle, "~/legacy name")
+        return "goto"
+      end,
+      function(p)
+        equal(has(p, "open").subtitle, "~/.legacy $(literal)")
         return "open"
       end,
     },
-  }, target)
+    input = function() return "~/.legacy $(literal)/" end,
+  }, jump)
+end
+
+do
+  local home = os.getenv("HOME") or "/"
+  local base = home == "/" and "/" or home .. "/"
+  local entries = { base .. "last folder" }
+  for i = 1, 2000 do entries[#entries + 1] = base .. ("project-%04d"):format(i) end
+  run({
+    ctx = {},
+    exec = function(argv)
+      equal(argv[4], "rex-folders")
+      equal(argv[5], base)
+      return { ok = true, stdout = table.concat(entries, "\0") .. "\0" }
+    end,
+    picks = {
+      function(p)
+        assert(p.title:find("Too many folders", 1, true))
+        lacks(p, base .. "last folder")
+        return "filter"
+      end,
+      function(p)
+        has(p, base .. "last folder")
+        lacks(p, base .. "project-0001")
+      end,
+    },
+    input = function() return "LAST" end,
+  })
 end
 
 for _, ctx in ipairs{ remote_ctx, { session_id = remote_ctx.session_id, server = remote_ctx.server } } do

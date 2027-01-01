@@ -218,14 +218,17 @@ local function create_session_folder(ctx, parent, display_parent)
   end
 end
 
+local folder_limit = 2000 - 6 -- Open, Create, Go, Up, Filter and the hidden toggle.
+
 local function native_folders(ctx, path, prefix)
   return rex.call(terminal_creator .. ".list_dir", {
     session_id = ctx.session_id, block_id = ctx.block_id,
-    args = { path = path, prefix = prefix },
+    args = { path = path, prefix = prefix, limit = folder_limit },
   })
 end
 
-local function legacy_folders(ctx, path, _, hidden)
+local function legacy_folders(ctx, path, prefix, hidden)
+  path = path:gsub("([^/])/+$", "%1")
   local listing, err = host_exec(ctx, {
     "/bin/sh", "-c", [[
       [ -d "$1" ] && [ -r "$1" ] && [ -x "$1" ] || exit 3
@@ -239,13 +242,21 @@ local function legacy_folders(ctx, path, _, hidden)
       done
     ]], "rex-folders", path == "/" and "/" or path .. "/", hidden and "show" or "hide",
   })
-  if not listing then error(err, 0) end
-  if not listing.ok and listing.code ~= 3 then error(listing.stderr, 0) end
-  local entries = {}
+  if not listing then return nil, err end
+  if not listing.ok and listing.code ~= 3 then return nil, listing.stderr end
+  local entries, truncated = {}, false
+  prefix = prefix and prefix:lower()
   for dir in listing.stdout:gmatch("([^%z]+)") do
-    entries[#entries + 1] = { name = folder_name(dir) }
+    local name = folder_name(dir)
+    if not prefix or name:lower():sub(1, #prefix) == prefix then
+      if #entries == folder_limit then
+        truncated = true
+        break
+      end
+      entries[#entries + 1] = { name = name }
+    end
   end
-  return { path = path, status = listing.ok and "ok" or "unavailable", entries = entries }
+  return { path = path, status = listing.ok and "ok" or "unavailable", entries = entries, truncated = truncated }
 end
 
 local function listing_unsupported(err)
@@ -274,7 +285,7 @@ local function pick_session_folder(ctx, title)
     list = legacy_folders
     home = host_home(ctx)
   end
-  local current, hidden, prefix = home, false, nil
+  local current, hidden, prefix, notice = home, false, nil, nil
   local function display_path(path)
     if path == home then return "~" end
     if home == "/" then return "~" .. path end
@@ -295,6 +306,7 @@ local function pick_session_folder(ctx, title)
       items[1] = { id = "open", title = "Open session here", subtitle = display_path(current), icon = "folder" }
       items[2] = { id = "create", title = "Create new folder…", subtitle = display_path(current), icon = "folder" }
     end
+    items[#items + 1] = { id = "goto", title = "Go to folder…" }
     if current ~= "/" then
       local parent = current:match("^(.+)/[^/]+$") or "/"
       items[#items + 1] = { id = parent, title = "↑ Up one level", subtitle = display_path(parent) }
@@ -304,6 +316,7 @@ local function pick_session_folder(ctx, title)
       if listing.truncated or prefix then
         items[#items + 1] = { id = "filter", title = "Filter folders by prefix…", subtitle = prefix }
       end
+      items[#items + 1] = { id = "toggle", title = hidden and "Hide hidden folders" or "Show hidden folders" }
       if not listing.truncated then
         local entries = type(listing.entries) == "table" and listing.entries or {}
         table.sort(entries, function(a, b) return a.name < b.name end)
@@ -314,32 +327,56 @@ local function pick_session_folder(ctx, title)
           end
         end
       end
-      items[#items + 1] = { id = "toggle", title = hidden and "Hide hidden folders" or "Show hidden folders" }
     elseif current == "/" then
       error(heading .. " · /", 0)
     end
 
     local choice = rex.ui.pick{
-      title = heading .. " · " .. display_path(current),
+      title = (notice or heading) .. " · " .. display_path(current),
       placeholder = "Search or select a folder to browse", items = items,
     }
     if not choice then return end
+    notice = nil
     if choice == "open" then return current end
     if choice == "create" then
       local created = create_session_folder(ctx, current, display_path(current))
       if created then return created end
+      listing = nil
+    elseif choice == "goto" then
+      local path = rex.ui.input{
+        title = "Go to folder", placeholder = "/absolute/path or ~/folder", confirm = "Browse",
+      }
+      if path ~= nil then
+        local absolute = path:sub(1, 1) == "/"
+        local from_home = path == "~" or path:sub(1, 2) == "~/"
+        if path:find("%z") or not (absolute or from_home) then
+          notice = "Enter an absolute path or a path starting with ~/"
+        else
+          if from_home and list == legacy_folders then
+            path = path == "~" and home or home:gsub("/$", "") .. path:sub(2)
+          end
+          local target, failure = list(ctx, path, nil, hidden)
+          if target and target.status == "ok" then
+            listing, prefix = target, nil
+          elseif target then
+            notice = folder_errors[target.status] or "Folder unavailable"
+          else
+            notice = tostring(failure or "Rex could not list folders.")
+          end
+        end
+      end
     elseif choice == "toggle" then
-      hidden = not hidden
+      hidden, listing = not hidden, nil
     elseif choice == "filter" then
       local value = rex.ui.input{
         title = "Filter folders by prefix", placeholder = "Beginning of folder name",
         value = prefix or "", confirm = "Filter",
       }
       if value ~= nil then prefix = value ~= "" and value or nil end
+      listing = nil
     else
-      current, prefix = choice, nil
+      current, prefix, listing = choice, nil, nil
     end
-    listing = nil
   end
 end
 
