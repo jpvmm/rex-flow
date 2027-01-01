@@ -98,6 +98,8 @@ class Feed:
         self.project, self.session, self.executable = project, session, executable
         self.dirty = threading.Event()
         self.stopped = threading.Event()
+        self.discover = threading.Event()
+        self.discover.set()
         self.data = (None, [], "Loading…", "")
         self.process = None
         self.external = ([], ["Checking native agents…"])
@@ -121,13 +123,20 @@ class Feed:
             self.stopped.wait(5)
 
     def collect_native(self):
-        while not self.stopped.is_set():
+        while True:
+            self.discover.wait()
+            if self.stopped.is_set():
+                return
+            self.discover.clear()
             try:
                 self.external = inventory.external(type(self.project)())
             except Exception:
                 self.external = ([], ["Native inventory unavailable"])
             self.dirty.set()
-            self.stopped.wait(10)
+
+    def refresh(self):
+        self.discover.set()
+        self.dirty.set()
 
     def collect(self):
         while not self.stopped.is_set():
@@ -155,6 +164,7 @@ class Feed:
     def stop(self):
         self.stopped.set()
         self.dirty.set()
+        self.discover.set()
         if self.process and self.process.poll() is None:
             self.process.terminate()
 
@@ -247,8 +257,8 @@ def draw(screen, project, agents, offset, checked, colors, *, selected=0, histor
                 message = "Enter Show   Esc Hide   L Output   X Stop"
     write(height-3, 0, "─"*width)
     write(height-2, 0, message, bold)
-    footer = "↑↓ Select   H "+("Current" if history else "History")+"   Q Close"
-    write(height-1, 0, footer if width >= 35 else "↑↓ Select  H History  Q")
+    footer = "↑↓ Select   H "+("Current" if history else "History")+"   r Refresh   Q Close"
+    write(height-1, 0, footer if width >= 48 else "↑↓  H History  r  Q")
     screen.refresh()
     return offset
 
@@ -325,7 +335,7 @@ def watch(project, session, executable, failures):
                 until = 0
                 continue
             elif key == ord("r"):
-                feed.dirty.set()
+                feed.refresh()
                 continue
             else:
                 action = {10:"attach", 13:"attach", curses.KEY_ENTER:"attach", 27:"detach",
