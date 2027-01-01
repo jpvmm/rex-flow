@@ -58,7 +58,7 @@ class SetupTests(unittest.TestCase):
         self.assertEqual(self.trust.read_text(), '{"projects":{}}\n')
         self.assertEqual(stat.S_IMODE(self.trust.stat().st_mode), 0o600)
 
-    def check_installed(self):
+    def check_installed(self, in_place=None):
         result = self.setup_cli()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Linked rex-flow", result.stdout)
@@ -70,7 +70,7 @@ class SetupTests(unittest.TestCase):
             for name in SKILLS:
                 source = skills if name == "rex-orchestrator" else skills.parent / "shortcuts" / name
                 link = destination / name
-                self.assertTrue(link.is_symlink(), link)
+                self.assertEqual(link.is_symlink(), link != in_place, link)
                 self.assertEqual(link.resolve(), source)
                 links.append(link)
         self.check_trust()
@@ -145,6 +145,33 @@ class SetupTests(unittest.TestCase):
         self.check_conflict(self.claude)
         self.assertEqual(self.claude.readlink(), missing)
         self.assertFalse(missing.exists())
+
+    def test_setup_preserves_orchestrator_in_place(self):
+        bundle = self.script.parents[2]
+        self.claude.mkdir(parents=True)
+        for name in ("rex-orchestrator", "shortcuts"):
+            (bundle / name).rename(self.claude / name)
+        in_place = self.claude / "rex-orchestrator"
+        self.script = in_place / "scripts/flow.py"
+        inode = in_place.stat().st_ino
+        self.assertEqual(self.check_installed(in_place), self.check_installed(in_place))
+        self.assertEqual(in_place.stat().st_ino, inode)
+
+    def test_shared_parent_can_point_to_earlier_planned_directory(self):
+        self.claude.parent.mkdir()
+        relative = Path("../.agents/skills")
+        self.claude.symlink_to(relative)
+        self.assertFalse(self.codex.exists())
+        self.assertEqual(self.check_installed(), self.check_installed())
+        self.assertEqual(self.claude.readlink(), relative)
+
+    def test_shared_parent_cannot_point_through_an_unplanned_directory(self):
+        self.claude.parent.mkdir()
+        relative = Path("../missing/../.agents/skills")
+        self.claude.symlink_to(relative)
+        self.check_conflict(self.claude)
+        self.assertEqual(self.claude.readlink(), relative)
+        self.assertFalse((self.home / "missing").exists())
 
     def test_conflicting_target_symlinks_are_preserved(self):
         self.claude.mkdir(parents=True)
