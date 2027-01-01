@@ -361,6 +361,67 @@ Pass $(touch injected), "$HOME" and 'quotes' literally."""
         self.assertNotIn("--model", args[:-1])
         self.assertNotIn("requested_model", run)
 
+    def test_monitor_resume_reads_policy_once_per_action(self):
+        session = "original-pane"
+        for name, updated in (("changed", '{"codex":{"worker":{"model":"second"}}}'),
+                              ("malformed", "{")):
+            with self.subTest(policy=name):
+                self.policy.write_text('{"codex":{"worker":{"model":"first"}}}')
+                self.cli("spawn", name, "codex", "Resume from the monitor")
+                project = flow.Project()
+
+                def resume():
+                    self.fixture.tabs.clear()
+                    selected = next(row for row in flow.Project().monitored_agents(session)
+                                    if row.task == name and not row.superseded)
+                    return project.act(session, "resume", selected, None, None)
+
+                with patch.object(flow.model_policy, "load", wraps=flow.model_policy.load) as load:
+                    self.assertEqual(resume(), "Started a new attempt.")
+                    self.assertEqual(self.args_for(self.latest(name)), ["--model", "first"])
+                    self.assertEqual(load.call_count, 1)
+
+                    self.policy.write_text(updated)
+                    if name == "changed":
+                        self.assertEqual(resume(), "Started a new attempt.")
+                        self.assertEqual(self.args_for(self.latest(name)), ["--model", "second"])
+                    else:
+                        before = project.file.read_bytes()
+                        with self.assertRaisesRegex(ValueError, "Invalid model configuration"):
+                            resume()
+                        self.assertEqual(project.file.read_bytes(), before)
+                        self.assertEqual(self.fixture.tabs, {})
+                    self.assertEqual(load.call_count, 2)
+                self.fixture.tabs.clear()
+
+    def test_checked_deepseek_handoff_ignores_malformed_model_policy(self):
+        self.cli("spawn", "transfer", "codex", "Recover handoff")
+        self.fixture.tabs.clear()
+        self.fixture.fail_launch = True
+        with self.assertRaisesRegex(flow.Error, "timeout"):
+            self.cli("handoff", "transfer", "--to", "deepseek")
+        interrupted = self.latest("transfer")
+        self.assertEqual(interrupted["agent"], "deepseek")
+        self.assertIn("handoff", interrupted)
+        self.assertNotIn("block", interrupted)
+
+        self.fixture.fail_launch = False
+        self.policy.write_text("{")
+        self.cli("handoff", "transfer", "--checked")
+        task = flow.Project().task("transfer")
+        self.assertEqual(task["state"], "dispatched")
+        previous, run = task["attempts"][-2:]
+        self.assertTrue(previous["checked_absent"])
+        self.assertEqual(run["handoff"], interrupted["handoff"])
+        self.assertEqual(run["agent"], "deepseek")
+        notes = Path(run["output"]).parent
+        args = self.delivered(self.fixture.commands[run["block"]], run["cwd"])
+        self.assertEqual(args, [
+            "headless", "--permission-mode", "workspace-write", "--approval-policy", "never",
+            "--add-dir", str(notes), "--add-dir", str(self.fixture.repo / ".git"),
+            (notes / "brief-3.md").read_text().removesuffix("\n"),
+        ])
+
     def test_parallel_and_queued_dispatch_validate_before_saving(self):
         plan = self.fixture.base / "mixed plan.json"
         plan.write_text(json.dumps({"tasks": [
