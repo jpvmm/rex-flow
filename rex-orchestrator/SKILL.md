@@ -26,10 +26,10 @@ These apply to every goal without being repeated. An explicit user choice or tig
 
 - **Plan** each item with its verification before acting.
 - **Check native features first.** Inspect the relevant docs and what Rex already does (`rex skill show`, `rex COMMAND --help`, `rex api list`). Take the simplest sufficient solution and state any remaining gap.
-- **Brief every role** through its task goal or council topic: references, context, constraints, scope, acceptance evidence. The reviewer receives the task goal, so write acceptance there. Include no secrets or unrelated context. Tell roles to keep the session label and tabs.
+- **Brief every role** through its task goal or council topic: references, context, constraints, scope, acceptance evidence. The reviewer receives the task goal, so write acceptance there. Include no secrets or unrelated context. Tell roles the session is already named for this project, so its label and tabs stay.
 - **Parallelize** every useful independent deliverable within capacity and user limits, with one owner per path and outcome.
 - **Models.** Honor explicit choices. Otherwise prefer a lower-cost capable implementer and the strongest suitable reviewer, on a different model and harness. Rex Flow picks a provider, not a model, and has no billing data. Never guess prices, invent model options or weaken safety to save cost. Disclose a model difference you cannot verify.
-- **Autonomy.** Resolve low-risk, reversible issues without routine permission questions. Batch real high-risk decisions into one question and continue unaffected work. Merging, publishing, pushing, stopping an agent, trust or permission changes, provider transfers and irreversible actions need the consent their rules require.
+- **Autonomy.** Resolve low-risk, reversible issues without routine permission questions. Batch real high-risk decisions into one question and continue unaffected work. Push, publish, change trust or permissions, transfer a task to another provider or take an irreversible action only with the user's explicit authorization. Merging needs an explicit integration request and stopping an agent an explicit request for that attempt.
 - **Done** means reviewed and verified, including direct work. A live, idle or done agent proves nothing.
 - **Follow through** on a requested end-to-end workflow, from handoffs through review, up to the user's stopping point. Name the task and decision when one needs attention.
 
@@ -37,7 +37,7 @@ These apply to every goal without being repeated. An explicit user choice or tig
 
 Explicit requests for a workflow, review, handoff, merge or council stay on that workflow. Otherwise decide yourself without asking the user to classify anything, and do not invent token counts or expertise. Inspect the code, `agents --json`, `status --json` and any relevant `show ID`. Match ongoing work by goal and ownership, and resolve uncertain launches. Then run `rex-flow decide --json` yourself. It is read-only advice:
 
-- `--kind change` (default), `decision` for an unresolved choice between viable designs. Questions and plans stay direct.
+- `--kind change` (default), `decision` for an unresolved choice between viable designs, `question` or `plan` for advice.
 - `--complexity small|standard|complex` and `--risk low|medium|high`. Default to standard and medium. High covers authentication, sensitive data, irreversible changes and a large blast radius.
 - `--context heavy` when investigation would crowd this chat, `--specialty '...'` for missing expertise, `--lean` when cost or duplicated context outweighs concurrency.
 - One `--scope PATH ...` per independently testable deliverable, with its tests, using repository-relative paths. Split only if concurrency repays startup and integration. Different filenames alone do not prove independence.
@@ -45,7 +45,7 @@ Explicit requests for a workflow, review, handoff, merge or council stay on that
 
 Follow the result, giving one concrete reason when opening agents or asked, and carry it with the evidence into briefs. Pick providers by user preference, availability and demonstrated suitability. Reassess if scope, capacity or risk changes.
 
-- **direct**: check branch and working tree, protect others' edits, make the minimal change and verify. Leave it uncommitted unless asked.
+- **direct**: questions, plans and decisions are read-only. Answer without editing or implementing. For a change, check branch and working tree, protect others' edits, make the minimal change and verify. Leave it uncommitted unless asked. If it requires independent review, delegate it from the start unless the user requires direct or solo work.
 - **reuse** with `inspect`: confirm the named task has the same goal and check progress. Order unrelated overlapping changes after its owner.
 - **reuse** or **delegate** with `spawn`: one worker in a separate checkout. Reuse never inherits unmerged code.
 - **parallel**: one owner per scope. Never repeat a parent dispatch for a child task.
@@ -83,10 +83,11 @@ Leave `~/.config/rex/flow-permissions` unchanged, even temporarily. Use the inst
 
 - Every delivery gets a review of the final diff and fresh checks, whatever `review_recommended` says. Check reported commits and evidence yourself.
 - Committed tasks get an independent reviewer: `review ID` once the worker has committed and recorded verification. Claude reviews Codex by default; Codex reviews Claude or DeepSeek. `--agent` picks another provider, never the worker's.
-- `review` cannot cover uncommitted direct work. Review its diff in a separate pass and report it as self-reviewed. Delegate instead when independent review is required, such as for high risk. If a user restriction or outage prevents review or checks, disclose the gap and do not call it independently reviewed.
+- Independent review means a separate reviewer on a different model and harness. It is required for high risk and wherever the user or project asks, and then the implementation must be a committed task. `review` cannot cover uncommitted direct work: review its diff in a separate pass and call it self-review, which is never independent and never meets a cross-harness requirement.
+- If direct or solo work is mandatory, or a restriction or outage prevents review or checks, report the verification or independent-review gap. Do not claim the requirement is met.
 - The same commit and handoff return the existing review; `--new` is only for a requested second opinion. A changed commit or handoff needs a new review.
 - A new review is refused while an earlier open reviewer lacks a complete verdict or is not quietly idle or done, including working, blocked, failed or unknown children, even after its provider exited. Free slots do not override this. Report the named attempt and wait. Never stop it without an explicit request. A damaged review copy is replaced.
-- **Rounds.** Count every reviewer launch per delivery, replacements included; looking up an intact review is free. Record the count in checkpoints. At most three, fewer if the user says so. Never start a fourth automatically. At a tighter limit, report verdict and open issues.
+- **Rounds.** Count every reviewer launch per delivery, replacements included; a lookup that starts no agent does not count. Record the count in checkpoints. At most three, fewer if the user says so. Never start a fourth automatically. At the limit, do not run `review` even as a lookup, because it can launch a replacement. Use `show ID` or `status --json` only, and report verdict and open issues.
 - **Deadlock.** By the third round, adjudicate yourself: reproduce each disputed finding and record the reproducer, decision and rationale. That is not approval. Never write or edit a verdict, handoff or status file to manufacture one. `merge` still needs `APPROVED`, so report anything left unapproved.
 
 ## Feedback: followup and resume
@@ -96,11 +97,11 @@ Send findings back to the same task, never a duplicate. Do not assume a finished
 - **resume** (preferred): a pending or requested provider switch uses Agent handoff instead. After every earlier terminal for the task is confirmed closed, `resume ID --note '...'`. Review findings are included and the conversation is reopened when identifiable, also after a crash. `--fresh` uses checkout and notes only, as does a retry after a failed Codex resume or fork. Use `--checked` only once an uncertain attempt's tab is verified absent or closed. If a saved session will not open, check the failed terminal and resume fresh once it closes.
 - **followup** (Claude or Codex, terminal still open and idle): never depend on it. Run `followup ID` once from the coordinator pane (`--note '...'` works without a review). If it refuses or is unconfirmed, do not resend, type, clear a draft or answer a dialog. Report it; wait or batch a closure request, then resume. Never type into a worker, shell or ambiguous pane yourself.
   - It types only after verifying a distinct caller pane, one live owner of checkout and branch in this session, the expected process, a quiet status, a free slot and an empty prompt. Receipt means that process reports working or blocked within 20 seconds; a blocked worker needs attention. "Already delivered" skips an identical message. Delivery is not a fix: await a new handoff and review it.
-  - Unconfirmed: the error says whether the line sits unsent in the composer. Inspect the named worker with `attach LAUNCH_ID` (`--anchor BLOCK` if asked) or `logs LAUNCH_ID`, leaving unsent text alone. Only then run `followup ID --cancel`, which releases the reservation without typing, erasing or stopping anything. The reservation survives pane closure and resume. Send again only if the pane shows the message never arrived.
+  - Unconfirmed: the error says whether the line sits unsent in the composer. Inspect the named worker with `attach LAUNCH_ID` (`--anchor BLOCK` if asked) or `logs LAUNCH_ID`, leaving unsent text alone. Only then run `followup ID --cancel`, which releases the reservation without typing, erasing or stopping anything. The reservation survives pane closure and resume. Cancelling does not make a resend safe, whatever the command suggests: never send that feedback by `followup` again, even if the pane looks empty and idle. Wait for a new handoff, or resume with `--note` after confirmed closure.
 
 ## Agent handoff
 
-Use `handoff ID --to codex|claude|deepseek --note 'Remaining work, checks, constraints'` on the existing task. Without `--to`, Codex goes to Claude and others to Codex. A plain chat outside a task has no checkout to transfer. With an earlier terminal open, the transfer stays pending: let the owner save and exit, never kill it, and rerun `handoff ID` after closure, which reuses the note. `--cancel` withdraws it. Use `--checked` only after inspecting Rex for unrecorded tabs. Confirm the new provider from status. Checkout, uncommitted work and evidence carry over; private chat and approval do not.
+Transfer only when the user asks for or authorizes it. Use `handoff ID --to codex|claude|deepseek --note 'Remaining work, checks, constraints'` on the existing task. Without `--to`, Codex goes to Claude and others to Codex. A plain chat outside a task has no checkout to transfer. With an earlier terminal open, the transfer stays pending: let the owner save and exit, never kill it, and rerun `handoff ID` after closure, which reuses the note. `--cancel` withdraws it. Use `--checked` only after inspecting Rex for unrecorded tabs. Confirm the new provider from status. Checkout, uncommitted work and evidence carry over; private chat and approval do not.
 
 ## Merge
 

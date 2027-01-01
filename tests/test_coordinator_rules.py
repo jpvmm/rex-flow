@@ -1,7 +1,10 @@
 """Install the skill bundle without the repository docs and read it back as a coordinator does."""
+import contextlib
+import io
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -12,13 +15,18 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "rex-orchestrator/scripts"))
 import flow
 
+# Each rule lists terms one installed paragraph or bullet must state together.
 RULES = (
-    "with its verification", "Check native features first", "Brief every role", "one owner per path",
-    "different model and harness", "Never guess prices", "Batch real high-risk decisions",
-    "including direct work", "replacements included", "Never start a fourth automatically",
-    "By the third round", "That is not approval", "confirmed closed", "never depend on it",
-    "Preserve the session label", "Only on an explicit integration request",
-    "only on an explicit user request", "flow-permissions` unchanged",
+    ("plan", "verification"), ("native", "simplest"), ("brief", "references", "acceptance"),
+    ("already named", "label", "tabs"), ("one owner", "capacity"), ("different model and harness", "prices"),
+    ("push", "publish", "trust", "transfer", "explicit authorization"), ("transfer", "user asks", "authorizes"),
+    ("merging", "explicit", "stopping"), ("flow-permissions", "unchanged"), ("session label", "existing terminals"),
+    ("questions", "plans", "decisions", "read-only", "without editing"), ("done", "direct work"),
+    ("independent review", "different model and harness", "self-review", "never"),
+    ("direct or solo", "gap"), ("requires independent review", "delegate", "from the start"),
+    ("replacements", "three", "fourth"), ("limit", "`review`", "replacement", "`show id`", "status"),
+    ("third round", "reproducer", "rationale", "not approval"), ("resume", "confirmed closed"),
+    ("cancel", "never send", "empty"),
 )
 
 
@@ -48,27 +56,38 @@ class InstalledCoordinatorRulesTest(unittest.TestCase):
         launcher = self.home / ".local/bin/rex-flow"
         output = self.run_flow(launcher, "refresh")
         revision = output.split()[3]
-        for rule in RULES:
-            self.assertIn(rule, output)
+        paragraphs = output.lower().splitlines()
+        for terms in RULES:
+            self.assertTrue(any(all(term in line for term in terms) for line in paragraphs), terms)
         self.assertIn("Unchanged", self.run_flow(launcher, "refresh", "--since", revision))
         with (self.bundle / "rex-orchestrator/SKILL.md").open("a") as skill:
             skill.write("\nNewly installed rule.\n")
         self.assertIn("Newly installed rule.", self.run_flow(launcher, "refresh", "--since", revision))
 
-    def test_skills_need_no_repository_files_and_name_real_commands(self):
-        commands = set(re.findall(r"add_parser\(\"([\w-]+)\"", Path(flow.__file__).read_text()))
-        commands |= {"review", "resume", "handoff", "merge", "show", "logs", "attach", "detach", "stop"}
+    def test_skills_need_no_repository_files_and_their_commands_parse(self):
+        actions = next(a for a in flow.parser()._actions if a.dest == "action").choices
         options = set(re.findall(r"\"(--[\w-]+)\"", "".join(
             p.read_text() for p in (ROOT / "rex-orchestrator/scripts").glob("*.py"))))
+        values = {"ID": "x", "BLOCK": "b", "LAUNCH_ID": "l", "FILE": "f", "REVISION": "r", "PATH": "p",
+                  "SECTION": "decisions", "PROVIDER": "codex", "COMMAND": "status", "...": "text"}
         skills = [ROOT / "rex-orchestrator/SKILL.md", *ROOT.glob("shortcuts/*/SKILL.md")]
         self.assertEqual(len(skills), 1 + len(flow.ALIASES))
+        parsed = 0
         for path in skills:
             text = path.read_text()
             self.assertNotRegex(text, r"\]\(|\bdocs/|\.md#", path)
-            for name in re.findall(r"`rex-flow ([\w-]+)", text):
-                self.assertIn(name, commands, path)
-            for option in re.findall(r"--[a-z][a-z-]*", " ".join(re.findall(r"`[^`\n]*`", text))):
-                self.assertIn(option, options | {"--help"}, f"{path}: {option}")
+            for span in re.findall(r"`([^`\n]+)`", text):
+                for option in re.findall(r"--[a-z][a-z-]*", span):
+                    self.assertIn(option, options | {"--help"}, f"{path}: {option}")
+                words = shlex.split(span.removeprefix("rex-flow "))
+                # A bare command name is prose. With arguments, the real parser must accept it.
+                if len(words) < 2 or words[0] not in actions:
+                    continue
+                argv = [values.get(w, w.split("|")[0]) for w in words]
+                with self.subTest(command=span), contextlib.redirect_stderr(io.StringIO()):
+                    flow.parser().parse_args(argv)
+                    parsed += 1
+        self.assertGreater(parsed, 10)
 
     def test_shortcuts_point_at_guidance_the_coordinator_skill_has(self):
         skill = (ROOT / "rex-orchestrator/SKILL.md").read_text()
