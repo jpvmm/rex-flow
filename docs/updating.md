@@ -66,12 +66,12 @@ Run the check first. Then fetch, and stop if the fetch fails.
 git -C "$clone" fetch --tags origin
 ```
 
-Set `REF` to a tag or full commit from the [release notes](https://github.com/jpvmm/rex-flow/releases) or your team. Its code can run as soon as the clone changes, so choose one you trust.
+Set `REF` to a full commit ID, or a tag written as `refs/tags/NAME`, from the [release notes](https://github.com/jpvmm/rex-flow/releases) or your team. A short name can also match a branch, so do not use one. Its code can run as soon as the clone changes, so choose one you trust.
 
 ```sh
 REF=''
-git -C "$clone" rev-parse --verify "${REF:?}^{commit}" &&
-git -C "$clone" checkout --detach --no-overwrite-ignore "$REF" &&
+commit=$(git -C "$clone" rev-parse --verify "${REF:?}^{commit}") &&
+git -C "$clone" checkout --detach --no-overwrite-ignore "$commit" &&
 python3 -B "$clone/rex-orchestrator/scripts/flow.py" setup
 ```
 
@@ -83,7 +83,7 @@ The clone stays detached, so `git pull` will not move it. Repeat on the next mac
 
 ### Missing install
 
-Follow [Install on macOS](../README.md#install-on-macos) on that machine, then run the check and update to `REF`.
+If the location where you would clone (`~/rex-flow` by default) already exists, stop and hold. Otherwise follow [Install on macOS](../README.md#install-on-macos) on that machine, then run the check and update to `REF`.
 
 ## 3. Verify the installed code
 

@@ -26,8 +26,10 @@ The layout above is illustrative. Workers and reviewers run in detached Rex term
 
 Use a local Rex session with **Bash or Zsh**, Python 3.9 or newer, Git 2.38 or newer, and the signed-in `codex` and `claude` CLIs on your PATH. These are the default review partners. You can also [use DeepSeek](docs/operations.md#optional-deepseek-provider) for workers, reviews and councils with the optional `dsh` CLI.
 
+`~/rex-flow` must not exist yet. If it does, stop and [check that install](docs/updating.md#1-check) instead.
+
 ```sh
-git clone https://github.com/jpvmm/rex-flow.git ~/rex-flow
+git clone https://github.com/jpvmm/rex-flow.git ~/rex-flow &&
 python3 -B ~/rex-flow/rex-orchestrator/scripts/flow.py setup
 ```
 
