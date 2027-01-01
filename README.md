@@ -51,7 +51,7 @@ dofile(os.getenv("HOME") .. "/rex-flow/rex-flow.lua")
 | **Ctrl+Cmd+B** | Shows or reopens Agents beside the focused project terminal |
 | **Ctrl+Shift+Cmd+D** | Opens a fresh [DeepSeek terminal](docs/operations.md#optional-deepseek-provider) in the focused folder |
 
-**Sessions on a remote host:** Rex for Mac runs shortcuts from the Mac's own `init.lua`, so keep the `dofile` line there. Install Rex Flow on the host too, with the same two setup commands. The shortcuts then run Rex Flow and browse folders on the machine that owns the focused session. Update both clones together.
+**Sessions on a remote host:** Rex for Mac runs shortcuts from the Mac's own `init.lua`, so keep the `dofile` line there. Install Rex Flow on the host too, with the same two setup commands. The shortcuts then run Rex Flow and browse folders on the machine that owns the focused session. The Mac loads the Lua. Each machine owns its clone, launcher and skills, so [check, update or roll back](docs/updating.md) one machine at a time.
 
 To open Claude, choose **Rex: Talk to Claude** from the command palette. The pickers and palette actions come from [rex-flow.lua](rex-flow.lua).
 
@@ -90,6 +90,7 @@ Rex Flow uses [Semantic Versioning 2.0.0](RELEASING.md#choose-the-version). Duri
 | Guide | Use it for |
 | --- | --- |
 | [Sessions, Agents and recovery](docs/operations.md) | Installation, permissions, tab selection, panel controls, capacity, missing terminals and interrupted launches |
+| [Updating and rollback](docs/updating.md) | Per-machine version checks, holds, pinned updates and recovery |
 | [Delegation and project memory](docs/workflows.md) | Direct work, parallel plans, context reuse, provider transfers, councils, checkpoints and worktree recovery |
 | [Reviews and follow-ups](docs/reviews.md) | Duplicate prevention, retries, delivery uncertainty, approval checks and local integration |
 | [Testing Rex Flow](docs/testing.md) | A copyable live exercise, observable results, targeted regression tests and the full suite |
