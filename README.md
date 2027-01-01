@@ -85,7 +85,7 @@ Ask “Show my agents here” to add the panel. Delegated work starts from a cle
 
 ## Releases
 
-Rex Flow uses [Semantic Versioning 2.0.0](RELEASING.md#choose-the-version). During initial development (`0.x`), a minor release can include breaking changes. Check the [release notes](https://github.com/jpvmm/rex-flow/releases) before upgrading, then follow [Updating and rollback](docs/updating.md). For a new install, you can [pick a specific version](RELEASING.md#install-a-pinned-tag).
+Rex Flow uses [Semantic Versioning 2.0.0](RELEASING.md#choose-the-version). During initial development (`0.x`), a minor release can include breaking changes. Check the [release notes](https://github.com/jpvmm/rex-flow/releases) before upgrading, then follow [Updating and rollback](docs/updating.md).
 
 ## Guides
 
