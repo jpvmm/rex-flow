@@ -218,35 +218,80 @@ local function create_session_folder(ctx, parent, display_parent)
   end
 end
 
+local function native_folders(ctx, path, prefix)
+  return rex.call(terminal_creator .. ".list_dir", {
+    session_id = ctx.session_id, block_id = ctx.block_id,
+    args = { path = path, prefix = prefix },
+  })
+end
+
+local function legacy_folders(ctx, path, _, hidden)
+  local listing, err = host_exec(ctx, {
+    "/bin/sh", "-c", [[
+      [ -d "$1" ] && [ -r "$1" ] && [ -x "$1" ] || exit 3
+      if [ "$2" = show ]; then
+        set -- "$1"* "$1".[!.]* "$1"..?*
+      else
+        set -- "$1"*
+      fi
+      for dir do
+        if [ -d "$dir" ]; then printf "%s\0" "$dir"; fi
+      done
+    ]], "rex-folders", path == "/" and "/" or path .. "/", hidden and "show" or "hide",
+  })
+  if not listing then error(err, 0) end
+  if not listing.ok and listing.code ~= 3 then error(listing.stderr, 0) end
+  local entries = {}
+  for dir in listing.stdout:gmatch("([^%z]+)") do
+    entries[#entries + 1] = { name = folder_name(dir) }
+  end
+  return { path = path, status = listing.ok and "ok" or "unavailable", entries = entries }
+end
+
+local function listing_unsupported(err)
+  local message = tostring(err):lower()
+  return message:find("method_not_found", 1, true) or message:find("revision_too_low", 1, true)
+    or message:find("method not found", 1, true) or message:find("unknown method", 1, true)
+    or message:match('method "[^"]+" not found')
+    or message:find("has no method", 1, true) or message:find("exposes no methods", 1, true)
+    or message:find("not a terminal", 1, true)
+end
+
+local folder_errors = {
+  missing = "Folder missing", not_dir = "Not a folder", denied = "Access denied",
+}
+
 local function pick_session_folder(ctx, title)
-  local home = host_home(ctx)
-  local current, hidden = home, false
+  local list, listing, err = native_folders
+  if ctx.session_id and ctx.block_id then
+    listing, err = list(ctx, "~")
+    if not listing and not listing_unsupported(err) then error(err or "Rex could not list folders.", 0) end
+  end
+  local home
+  if listing then
+    home = listing.home and listing.home ~= "" and listing.home or listing.path
+  else
+    list = legacy_folders
+    home = host_home(ctx)
+  end
+  local current, hidden, prefix = home, false, nil
   local function display_path(path)
     if path == home then return "~" end
+    if home == "/" then return "~" .. path end
     if path:sub(1, #home + 1) == home .. "/" then return "~" .. path:sub(#home + 1) end
     return path
   end
   while true do
-    -- Pass the path as data. NUL separators preserve whitespace in folder names.
-    local listing, err = host_exec(ctx, {
-      "/bin/sh", "-c", [[
-        [ -d "$1" ] && [ -r "$1" ] && [ -x "$1" ] || exit 3
-        if [ "$2" = show ]; then
-          set -- "$1"* "$1".[!.]* "$1"..?*
-        else
-          set -- "$1"*
-        fi
-        for dir do
-          if [ -d "$dir" ]; then printf "%s\0" "$dir"; fi
-        done
-      ]],
-      "rex-folders", current == "/" and "/" or current .. "/", hidden and "show" or "hide",
-    })
-    if not listing then error(err, 0) end
-    if not listing.ok and listing.code ~= 3 then error(listing.stderr, 0) end
+    if not listing then
+      listing, err = list(ctx, current, prefix, hidden)
+      if not listing then error(err or "Rex could not list folders.", 0) end
+    end
+    current = listing.path
+    local ok = listing.status == "ok"
+    local heading = ok and title or folder_errors[listing.status] or "Folder unavailable"
 
     local items = {}
-    if listing.ok then
+    if ok then
       items[1] = { id = "open", title = "Open session here", subtitle = display_path(current), icon = "folder" }
       items[2] = { id = "create", title = "Create new folder…", subtitle = display_path(current), icon = "folder" }
     end
@@ -254,17 +299,28 @@ local function pick_session_folder(ctx, title)
       local parent = current:match("^(.+)/[^/]+$") or "/"
       items[#items + 1] = { id = parent, title = "↑ Up one level", subtitle = display_path(parent) }
     end
-    for dir in listing.stdout:gmatch("([^%z]+)") do
-      items[#items + 1] = { id = dir, title = folder_name(dir) .. "  ›", icon = "folder" }
-    end
-    if listing.ok then
+    if ok then
+      if listing.truncated then heading = "Too many folders · Filter by prefix" end
+      if listing.truncated or prefix then
+        items[#items + 1] = { id = "filter", title = "Filter folders by prefix…", subtitle = prefix }
+      end
+      if not listing.truncated then
+        local entries = type(listing.entries) == "table" and listing.entries or {}
+        table.sort(entries, function(a, b) return a.name < b.name end)
+        local base = current == "/" and "/" or current .. "/"
+        for _, entry in ipairs(entries) do
+          if hidden or entry.name:sub(1, 1) ~= "." then
+            items[#items + 1] = { id = base .. entry.name, title = entry.name .. "  ›", icon = "folder" }
+          end
+        end
+      end
       items[#items + 1] = { id = "toggle", title = hidden and "Hide hidden folders" or "Show hidden folders" }
     elseif current == "/" then
-      error("Cannot access the filesystem root.", 0)
+      error(heading .. " · /", 0)
     end
 
     local choice = rex.ui.pick{
-      title = (listing.ok and title or "Folder unavailable") .. " · " .. display_path(current),
+      title = heading .. " · " .. display_path(current),
       placeholder = "Search or select a folder to browse", items = items,
     }
     if not choice then return end
@@ -274,9 +330,16 @@ local function pick_session_folder(ctx, title)
       if created then return created end
     elseif choice == "toggle" then
       hidden = not hidden
+    elseif choice == "filter" then
+      local value = rex.ui.input{
+        title = "Filter folders by prefix", placeholder = "Beginning of folder name",
+        value = prefix or "", confirm = "Filter",
+      }
+      if value ~= nil then prefix = value ~= "" and value or nil end
     else
-      current = choice
+      current, prefix = choice, nil
     end
+    listing = nil
   end
 end
 
