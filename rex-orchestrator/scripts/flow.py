@@ -1511,13 +1511,11 @@ class Project:
             default = other
         elif handing_off:
             default = pending.get("to", other)
+            if not args.agent and t["state"] == "launch-uncertain" and t["attempts"][-1].get("handoff"):
+                default = t["agent"]
         agent = args.agent or default
         if not (handing_off and args.cancel or reviewing and args.max_reviews == 0):
-            candidates = [agent]
-            if (handing_off and not args.agent and t["state"] == "launch-uncertain"
-                    and t["attempts"][-1].get("handoff")):
-                candidates.append(t["agent"])
-            self.models_for(candidates)
+            self.models_for((agent,))
         runtime.reconcile(self, rex, t["attempts"][-1:], args.checked)
         if t["state"] == "preparing":
             if not (self.work(t) / ".git").is_file() or head(self.work(t)) != t["base"]:
@@ -2092,6 +2090,7 @@ class Project:
                 command = ["review", task, "--new", "--agent", run["agent"]] if role == "reviewer" else ["resume", task]
                 args = parser().parse_args(command)
                 import io
+                self.__dict__.pop("models", None)
                 with contextlib.redirect_stdout(io.StringIO()):
                     self.retry(args)
                 return "Started a new attempt."
