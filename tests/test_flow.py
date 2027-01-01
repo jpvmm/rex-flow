@@ -2115,6 +2115,25 @@ sys.exit(int(os.environ['STUB_EXIT']))
                 self.assertFalse((notes / "feedback.md").exists())
                 self.assertEqual((notes / "previous-feedback-4.md").read_bytes(), original)
 
+    def test_retry_cannot_treat_a_finite_review_as_interactive(self):
+        self.stub_dsh()
+        sha, _ = self.reviewed("api", "CHANGES")
+        self.tabs.clear()
+        self.cli("review", "api", "--new", "--agent", "deepseek")
+        reviewer = flow.Project().task("api")["attempts"][-1]
+        Path(reviewer["output"]).write_text(f"CHANGES {sha}\nNew findings.")
+        self.run_dsh(reviewer)
+        self.cli("resume", "api")
+        project = flow.Project()
+        feedback = project.home / "api/notes/feedback.md"
+        self.assertEqual(feedback.read_text(), f"CHANGES {sha}\nNew findings.")
+        Path(reviewer["exit_file"]).unlink()
+        project.task("api")["attempts"][-2]["agent"] = "claude"
+        project.save()
+        self.tabs.clear()
+        self.cli("resume", "api", "--fresh")
+        self.assertFalse(feedback.exists())
+
     def test_legacy_feedback_is_diagnosed_and_omitted(self):
         _, report = self.reviewed("api", "CHANGES")
         project = flow.Project()

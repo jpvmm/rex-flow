@@ -873,10 +873,10 @@ class Project:
         print("Plan saved. If dispatch stops, use status and run to launch remaining queued tasks.")
         self.run(new.values(), inventory)
 
-    def handoff_bytes(self, task, sha):
+    def handoff_bytes(self, task, sha, path=None):
         """Read the worker report once. Digest, copy and quote these bytes, never a second read."""
-        path = local_file(self.notes(task) / "handoff.md")
-        data = path.read_bytes() if path.is_file() else b""
+        path = path or self.notes(task) / "handoff.md"
+        data = read_bytes(path)
         marker, body = report_parts(data)
         if marker != "READY " + sha or not body:
             raise Error(f"Expected READY {sha} and verification evidence in {path}")
@@ -929,16 +929,41 @@ class Project:
         if self.checked_review(task, sha, data)[0] != "APPROVED":
             raise Error("Missing, negative or stale review. Review the current commit first.")
 
-    def review_feedback(self, task, *, required=False):
-        if task.get("review") is None and task["state"] != "reviewing":
+    def previous_review(self, task):
+        """Reconstruct the reviewed pair for feedback only, without restoring an active review."""
+        attempts = task["attempts"]
+        end = len(attempts)
+        while end and attempts[end - 1]["role"] == "worker":
+            end -= 1
+        if not end or end == len(attempts) or attempts[-1].get("agent") != task["agent"]:
+            raise Error("The previous copy has no matching review.")
+        reviewed = dict(task, attempts=attempts[:end])
+        worker = worker_context.last_worker(reviewed)
+        archive = self.notes(task) / f"previous-{end + 1}.md"
+        if not worker or worker.get("output") != str(archive):
+            raise Error("The reviewed worker handoff is missing.")
+        reviewer = reviewed["attempts"][-1]
+        reviewed["agent"] = worker.get("agent")
+        reviewed["review"] = dict(agent=reviewer.get("agent"), file=reviewer.get("output"),
+                                  sha=reviewer.get("review_sha"), handoff_sha256=reviewer.get("handoff_sha256"))
+        return reviewed, archive
+
+    def review_feedback(self, task, *, required=False, previous=None):
+        current = task.get("review") is not None or task["state"] == "reviewing"
+        if not current and not previous:
             if required:
                 raise Error("No completed review and no --note. There is nothing to send.")
             return None
         try:
-            sha, data = self.checked_head(task, require_clean=False)
+            archive = None
+            if not current:
+                task, archive = self.previous_review(task)
+            sha, data = self.checked_head(task, require_clean=False, handoff=archive)
             result, feedback = self.checked_review(task, sha, data)
             if not result:
                 raise Error("The reviewer exit or report could not be verified.")
+            if not current and (result != "CHANGES" or feedback != read_bytes(previous)):
+                raise Error("The previous copy does not match verified CHANGES.")
             if result == "APPROVED":
                 clean(self.work(task))
             return feedback
@@ -1125,7 +1150,7 @@ class Project:
     def notes(self, task):
         return self.home / task["id"] / "notes"
 
-    def checked_head(self, task, *, require_clean=True):
+    def checked_head(self, task, *, require_clean=True, handoff=None):
         self.check_worker(task)
         work = self.work(task)
         if git(work, "symbolic-ref", "--short", "HEAD") != task["branch"]:
@@ -1136,7 +1161,7 @@ class Project:
         if sha == task["base"]:
             raise Error("Commit the task changes before review.")
         git(work, "merge-base", "--is-ancestor", task["base"], sha)
-        return sha, self.handoff_bytes(task, sha)
+        return sha, self.handoff_bytes(task, sha, handoff)
 
     def transfer(self, task, agent, note, attempt, feedback):
         work, notes = self.work(task), self.notes(task)
@@ -1195,14 +1220,12 @@ class Project:
             options, conversation = worker_context.launch_options(agent, work, decision["mode"], parent_id)
             if git(work, "symbolic-ref", "--short", "HEAD") != task["branch"]:
                 raise Error("Task checkout changed branches.")
-            feedback = self.review_feedback(task)
+            feedback_file = local_file(notes / "feedback.md")
+            feedback = self.review_feedback(task, previous=feedback_file if feedback_file.exists() else None)
             if task["agent"] != agent:
                 transfer = self.transfer(task, agent, note, attempt, feedback)
-            feedback_file = local_file(notes / "feedback.md")
             if feedback_file.exists():
                 feedback_file.rename(notes / f"previous-feedback-{attempt}.md")
-                if task.get("review") is None:
-                    print("Review feedback omitted. The previous copy has no current review.", file=sys.stderr)
             if feedback:
                 feedback_file.write_bytes(feedback)
             task.pop("review", None)

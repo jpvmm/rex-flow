@@ -168,12 +168,15 @@ def exit_status(run, *, missing=None):
         return missing
     try:
         path = local_file(Path(run["exit_file"]))
+        dsh_result = path.name.startswith(".dsh-result-")
+        if dsh_result and run.get("agent") != "deepseek":
+            return None
         value = path.read_bytes().strip()
     except FileNotFoundError:
         return missing
     except (OSError, TypeError, ValueError):
         return None
-    if path.name.startswith(".dsh-result-"):
+    if dsh_result:
         if not value.startswith(b"exit "):
             return None
         value = value[5:]
