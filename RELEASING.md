@@ -47,6 +47,8 @@ Before tagging, work through the items that apply when a change calls Rex, edits
 
 ## Test locally and tag
 
+The optional combined testing tool and its tests need a Git that supports `--no-lazy-fetch`. Full coverage also uses Python 3.11 or newer and Lua 5.1. These are test requirements, and the runtime minimums stay the same.
+
 Use a clean checkout of the commit already pushed to `main`. Stop if a command fails, the checkout has local edits or HEAD differs from origin/main.
 
 ```sh
@@ -96,17 +98,13 @@ Never move or reuse a pushed tag. If the tag points to the wrong commit, discard
 
 ## Install a pinned tag
 
-New install:
+This is for a new install only. Use a trusted repository and release tag, and a destination path that does not exist yet. Replace `vX.Y.Z` with the tag. The commands resolve the tag to one commit and run setup only if every earlier step succeeds.
 
 ```sh
-git clone --branch v0.1.0 https://github.com/jpvmm/rex-flow.git ~/rex-flow
-python3 ~/rex-flow/rex-orchestrator/scripts/flow.py setup
-```
-
-Existing clone:
-
-```sh
-git -C ~/rex-flow fetch --tags
-git -C ~/rex-flow checkout --detach v0.1.0
-python3 ~/rex-flow/rex-orchestrator/scripts/flow.py setup
+version=vX.Y.Z
+dir="$HOME/rex-flow"
+git clone --no-checkout https://github.com/jpvmm/rex-flow.git "$dir" &&
+  commit=$(git -C "$dir" rev-parse --verify "refs/tags/$version^{commit}") &&
+  git -C "$dir" checkout --detach "$commit" &&
+  python3 "$dir/rex-orchestrator/scripts/flow.py" setup
 ```
