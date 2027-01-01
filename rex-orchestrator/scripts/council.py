@@ -40,6 +40,8 @@ def report(record, role):
         return ""
     path = local_file(Path(run["output"]))
     try:
+        if path.stat().st_nlink > 1:
+            raise ValueError(f"Expected a single hard link, so each opinion stays independent: {path}")
         marker, _, body = path.read_text(encoding="utf-8").partition("\n")
     except FileNotFoundError:
         return ""

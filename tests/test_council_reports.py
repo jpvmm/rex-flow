@@ -26,11 +26,12 @@ class CouncilReportTest(unittest.TestCase):
             Path(runs[-1]["output"]).write_text(f"COMPLETE {record['base']}\nAdvice from {role}.")
         return f"COMPLETE {record['base']}".encode(), Path(record["members"]["critic"][-1]["output"])
 
-    def assert_only_critic_incomplete(self, refusal):
+    def assert_incomplete(self, refusal, pending=("critic",)):
         for mode, pane in ((), "closed"), (("--offline",), "unknown"):
             status = json.loads(self.cli("status", "--json", *mode))
-            self.assertEqual(status["councils"][0]["ready"], ["architect", "security", "simplifier"])
-            self.assertEqual(status["councils"][0]["pending"], ["critic"])
+            self.assertEqual(status["councils"][0]["ready"],
+                             [role for role in ("architect", "critic", "security", "simplifier") if role not in pending])
+            self.assertEqual(status["councils"][0]["pending"], list(pending))
             self.assertEqual(status["councils"][0]["panes"]["critic"], pane)
             self.assertEqual(status["councils"][0]["state"], "waiting")
             self.assertEqual(status["tasks"][0]["evidence"], f"APPROVED {self.sha}")
@@ -45,12 +46,15 @@ class CouncilReportTest(unittest.TestCase):
         self.cli("council", "collect", "design")
         self.tabs.clear()
         before = test_flow.flow.Project().councils
+        architect = Path(before["design"]["members"]["architect"][-1]["output"])
         valid = report.rename(report.with_name("elsewhere.md"))
         cases = {
             "invalid UTF-8": (lambda: report.write_bytes(valid.read_bytes() + b"\xff"), "Expected UTF-8"),
             "unreadable": (lambda: os.close(os.open(report, os.O_CREAT, 0)), "Permission denied"),
             "link to a valid report": (lambda: report.symlink_to(valid), "Expected a regular local file"),
             "dangling link": (lambda: report.symlink_to("absent.md"), "Expected a regular local file"),
+            "hard link outside the council": (lambda: os.link(valid, report), "Expected a single hard link"),
+            "hard link shared by two roles": (lambda: os.link(architect, report), "Expected a single hard link"),
             "directory": (report.mkdir, "Expected a regular local file"),
             "FIFO": (lambda: os.mkfifo(report), "Expected a regular local file"),
         }
@@ -60,7 +64,8 @@ class CouncilReportTest(unittest.TestCase):
             with self.subTest(name):
                 create()
                 try:
-                    self.assert_only_critic_incomplete(refusal)
+                    self.assert_incomplete(
+                        refusal, ("architect", "critic") if name == "hard link shared by two roles" else ("critic",))
                     for checked in (), ("--checked",):
                         with self.assertRaisesRegex((OSError, ValueError), refusal):
                             self.cli("council", "continue", "design", *checked)
@@ -73,7 +78,7 @@ class CouncilReportTest(unittest.TestCase):
         _, report = self.start()
         self.tabs.clear()
         report.unlink()
-        self.assert_only_critic_incomplete("Missing completed critic report")
+        self.assert_incomplete("Missing completed critic report")
         self.cli("council", "continue", "design")
         self.assertEqual(len(self.tabs), 1)
         members = test_flow.flow.Project().councils["design"]["members"]
