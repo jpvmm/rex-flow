@@ -2064,6 +2064,57 @@ sys.exit(int(os.environ['STUB_EXIT']))
                     transfer = Path(flow.Project().task(action)["attempts"][-1]["handoff"])
                     self.assertIn("## Review feedback\n" + report.read_text(), transfer.read_text())
 
+    def test_changes_survive_repeated_worker_launches_at_the_reviewed_commit(self):
+        for action in ("handoff", "fresh", "checked"):
+            with self.subTest(action=action):
+                _, report = self.reviewed(action, "CHANGES")
+                folder = flow.Project().home / action
+                self.tabs.clear()
+                if action == "checked":
+                    with patch.object(self, "fail_launch", True), self.assertRaisesRegex(flow.Error, "timeout"):
+                        self.cli("resume", action)
+                else:
+                    self.cli("resume", action)
+                self.tabs.clear()
+                if action == "handoff":
+                    (folder / "code/api.py").write_text("in progress")
+                    self.cli("handoff", action)
+                else:
+                    self.cli("resume", action, "--" + action)
+                task = flow.Project().task(action)
+                self.assertNotIn("review", task)
+                self.assertEqual((folder / "notes/feedback.md").read_bytes(), report.read_bytes())
+                if action == "handoff":
+                    transfer = Path(task["attempts"][-1]["handoff"])
+                    self.assertIn("## Review feedback\n" + report.read_text(), transfer.read_text())
+
+    def test_retry_rechecks_the_original_worker_and_review(self):
+        for damage in ("archive", "exit", "report", "provider"):
+            with self.subTest(damage=damage):
+                _, report = self.reviewed(damage, "CHANGES")
+                self.tabs.clear()
+                self.cli("resume", damage)
+                project = flow.Project()
+                worker, reviewer, _ = project.task(damage)["attempts"]
+                notes = project.home / damage / "notes"
+                original = report.read_bytes()
+                self.assertEqual((notes / "feedback.md").read_bytes(), original)
+                if damage == "archive":
+                    Path(worker["output"]).write_bytes(report.with_name("handoff.md").read_bytes() + b"Edited.")
+                elif damage == "exit":
+                    Path(worker["exit_file"]).write_text("1")
+                elif damage == "report":
+                    report.write_bytes(original + b"Edited.")
+                else:
+                    reviewer["agent"] = worker["agent"]
+                    project.save()
+                self.tabs.clear()
+                self.cli("handoff", damage)
+                transfer = Path(flow.Project().task(damage)["attempts"][-1]["handoff"])
+                self.assertIn("## Review feedback\n(none)", transfer.read_text())
+                self.assertFalse((notes / "feedback.md").exists())
+                self.assertEqual((notes / "previous-feedback-4.md").read_bytes(), original)
+
     def test_legacy_feedback_is_diagnosed_and_omitted(self):
         _, report = self.reviewed("api", "CHANGES")
         project = flow.Project()
