@@ -1,6 +1,7 @@
 """Install the skill bundle without the repository docs and read it back as a coordinator does."""
 import contextlib
 import io
+import json
 import os
 from pathlib import Path
 import re
@@ -27,6 +28,10 @@ RULES = (
     ("replacements", "three", "fourth"), ("limit", "`review`", "replacement", "`show id`", "status"),
     ("third round", "reproducer", "rationale", "not approval"), ("resume", "confirmed closed"),
     ("cancel", "never send", "empty"),
+    ("economical", "reviewer", "different model and harness", "explicit"),
+    ("`doctor`", "flow-models.json", "worker", "reviewer", "coordinator", "council", "effort"),
+    ("mismatch", "before", "dispatch"), ("requested_model", "requested_effort", "not proof", "provider name"),
+    ("invalid", "error", "never", "fall back"), ("edit", "flow-models.json", "only", "asks"),
 )
 
 
@@ -88,6 +93,20 @@ class InstalledCoordinatorRulesTest(unittest.TestCase):
                     flow.parser().parse_args(argv)
                     parsed += 1
         self.assertGreater(parsed, 10)
+
+    def test_model_guide_is_linked_and_its_example_fits_the_contract(self):
+        self.assertIn("](docs/models.md)", (ROOT / "README.md").read_text())
+        examples = re.findall(r"```json\n(.*?)```", (ROOT / "docs/models.md").read_text(), re.S)
+        self.assertEqual(len(examples), 1)
+        config = json.loads(examples[0])
+        self.assertTrue(config)
+        self.assertLessEqual(set(config), {"codex", "claude"})
+        for roles in config.values():
+            self.assertLessEqual(set(roles), {"worker", "reviewer", "coordinator", "council"})
+            for choice in roles.values():
+                self.assertLessEqual(set(choice), {"model", "effort"})
+                self.assertRegex(choice["model"], r"^your-[a-z-]+-id$")
+                self.assertIn(choice.get("effort", "low"), ("low", "medium", "high"))
 
     def test_shortcuts_point_at_guidance_the_coordinator_skill_has(self):
         skill = (ROOT / "rex-orchestrator/SKILL.md").read_text()

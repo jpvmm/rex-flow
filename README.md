@@ -93,6 +93,7 @@ Rex Flow uses [Semantic Versioning 2.0.0](RELEASING.md#choose-the-version). Duri
 | --- | --- |
 | [Sessions, Agents and recovery](docs/operations.md) | Installation, permissions, tab selection, panel controls, capacity, missing terminals and interrupted launches |
 | [Updating and rollback](docs/updating.md) | Per-machine version checks, holds, pinned updates and recovery |
+| [Models and effort](docs/models.md) | Per-machine model choices for each role, checking what was requested, and reverting |
 | [Delegation and project memory](docs/workflows.md) | Direct work, parallel plans, context reuse, provider transfers, councils, checkpoints and worktree recovery |
 | [Reviews and follow-ups](docs/reviews.md) | Duplicate prevention, retries, delivery uncertainty, approval checks and local integration |
 | [Testing Rex Flow](docs/testing.md) | A copyable live exercise, observable results, targeted regression tests and the full suite |
