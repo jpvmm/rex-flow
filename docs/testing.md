@@ -86,18 +86,23 @@ If the verdict is missing, stale or negative, leave the branch alone. Use the re
 
 ## Manual regression: correct with tabs open
 
-This uses real provider sessions. Run it only with a Rex Flow version where `rex-flow resume --help` lists `--isolated`. Use a fresh lab from step 1.
+This uses real provider sessions. Run it only with a Rex Flow version where `rex-flow resume --help` lists `--isolated`. Start a fresh lab with the [shell commands in step 1](#1-create-a-disposable-project), which create the required initial commit. The folder picker alone does not initialize Git.
 
 1. Tell the coordinator: “Spawn Claude task `calc` to implement `add` in `calculator.py` with a unittest and commit it. Have Codex review it once. Keep all terminals. Then wait for me.”
 2. After both finish, select the **worker** row in Agents and press **Enter**. Type `unsent draft` without pressing Enter. Focus Agents, select the same row and press **Esc** to hide the pane.
 3. Record `git rev-parse rex/calc` and the worker and reviewer block and launch IDs from the task’s attempts in `~/.local/bin/rex-flow status --json`.
-4. Tell the coordinator to run the command below once. The note makes the scenario work with either `APPROVED` or `CHANGES`.
+4. Check that `calc` has a verified `READY` commit, a clean worker checkout, completed reports, quiet open agents and no unresolved delivery. Then tell the coordinator to run the command below once. Isolated correction needs current `CHANGES` or a concrete new note. This note covers either verdict.
 
    ```sh
    ~/.local/bin/rex-flow resume calc --isolated --note 'Add subtract with a unittest. Address any review findings.'
    ```
 
-5. If the new worker is still busy, ask the coordinator to run the same command again and show the output.
+5. Before any second review, have the coordinator check `status --json` and `agents --json`. Only if the new worker is still busy, ask it to run this once, exactly as written, and show the refusal. Do not add a note or retry. If the worker has finished, skip this step and record the busy check as untested.
+
+   ```sh
+   ~/.local/bin/rex-flow resume calc --isolated
+   ```
+
 6. After a new `READY` handoff, check `status --json`, then ask for one Codex review of `calc`.
 
 | Check | Expected result |
@@ -105,7 +110,7 @@ This uses real provider sessions. Run it only with a Rex Flow version where `rex
 | New attempt | Task `calc` keeps its history and gains one background worker on a new branch and worktree. |
 | Open terminals | The earlier blocks remain. Showing the old worker reveals the draft still unsent. |
 | Earlier work | `rex/calc` still resolves to the recorded commit. |
-| Repeat while busy | It is refused and no extra worker starts. |
+| Resume while busy | The command without a note is refused and no extra worker starts. |
 | Approval | The new commit has no approval until the new review returns one. |
 | Review scope | The review covers `add` and `subtract` from the original base. It is the second reviewer attempt. |
 
