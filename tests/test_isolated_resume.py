@@ -1,5 +1,8 @@
+import contextlib
+import io
 import json
 import os
+import sys
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -306,13 +309,94 @@ class IsolatedResumeTest(unittest.TestCase):
         report.write_bytes(before[3][report])
         self.assertEqual(self.snapshot(), before)
 
+    def test_verified_changes_survive_isolated_recovery(self):
+        for recovery in ("fresh", "checked", "handoff"):
+            with self.subTest(recovery=recovery):
+                _, report = self.reviewed(recovery, "CHANGES")
+                if recovery == "handoff":
+                    self.cli("resume", recovery, "--isolated")
+                    task = flow.Project().task(recovery)
+                    worker = task["attempts"][-1]
+                    sha = self.commit(Path(worker["cwd"]), "api.py", "v2")
+                    self.report(worker, "handoff.md", f"READY {sha}\nChecked the first correction.")
+                    self.tabs.clear()
+                    self.cli("review", recovery)
+                    report = Path(flow.Project().task(recovery)["review"]["file"])
+                    report.write_text(f"CHANGES {sha}\nFindings on the first correction.")
+                task = flow.Project().task(recovery)
+                handoff = Path(task["attempts"][-2]["output"])
+                original = {p: p.read_bytes() for p in (handoff, report)}
+                self.tabs.clear()
+                if recovery == "checked":
+                    with patch.object(self, "fail_launch", True), self.assertRaisesRegex(flow.Error, "timeout"):
+                        self.cli("resume", recovery, "--isolated")
+                else:
+                    self.cli("resume", recovery, "--isolated")
+                work = Path(flow.Project().task(recovery)["attempts"][-1]["cwd"])
+                (work / "api.py").write_text("Correction in progress.")
+                self.tabs.clear()
+                if recovery == "handoff":
+                    self.cli("handoff", recovery)
+                else:
+                    self.cli("resume", recovery, "--" + recovery)
+                revised = flow.Project().task(recovery)
+                worker = revised["attempts"][-1]
+                notes = Path(worker["output"]).parent
+                self.assertEqual((notes / "feedback.md").read_bytes(), original[report])
+                self.assertEqual(revised["attempts"][:len(task["attempts"])], task["attempts"])
+                self.assertEqual({p: p.read_bytes() for p in original}, original)
+                self.assertEqual((work / "api.py").read_text(), "Correction in progress.")
+                self.assertNotIn("review", revised)
+                if recovery == "handoff":
+                    self.assertIn("## Review feedback\n" + report.read_text(), Path(worker["handoff"]).read_text())
+
+    def test_isolated_recovery_omits_tampered_or_stale_findings(self):
+        for damage, reason in (
+                ("handoff", "copy of the reviewed handoff"), ("copy", "copy of the reviewed handoff"),
+                ("report", "does not match verified CHANGES"), ("receipt", "worker has no successful exit"),
+                ("provider", "reviewer is not the other known provider"), ("head", "moved from the reviewed commit")):
+            with self.subTest(damage=damage):
+                _, report = self.reviewed(damage, "CHANGES")
+                self.tabs.clear()
+                self.cli("resume", damage, "--isolated")
+                self.tabs.clear()
+                project = flow.Project()
+                worker, reviewer, isolated = project.task(damage)["attempts"]
+                notes = Path(isolated["output"]).parent
+                feedback = report.read_bytes()
+                if damage == "handoff":
+                    handoff = Path(worker["output"])
+                    handoff.write_bytes(handoff.read_bytes() + b"\nChanged.")
+                elif damage == "copy":
+                    (notes / "previous-handoff.md").write_bytes(b"Changed.")
+                elif damage == "report":
+                    report.write_bytes(feedback + b"\nChanged.")
+                elif damage == "receipt":
+                    Path(worker["exit_file"]).write_text("1\n")
+                elif damage == "provider":
+                    reviewer["agent"] = worker["agent"]
+                    project.save()
+                else:
+                    self.commit(Path(isolated["cwd"]), "api.py", "Advanced.")
+                with contextlib.redirect_stderr(io.StringIO()) as warning:
+                    self.cli("handoff", damage)
+                self.assertIn("Review feedback omitted.", warning.getvalue())
+                self.assertIn(reason, warning.getvalue())
+                replacement = flow.Project().task(damage)["attempts"][-1]
+                self.assertIn("## Review feedback\n(none)", Path(replacement["handoff"]).read_text())
+                self.assertFalse((notes / "feedback.md").exists())
+                self.assertEqual((notes / "previous-feedback-4.md").read_bytes(), feedback)
+
     def test_finite_opt_in_uses_existing_permissions_and_trust(self):
-        self.reviewed("api", "CHANGES")
+        _, report = self.reviewed("api", "CHANGES")
         with patch.dict(os.environ, {"REX_FLOW_FINITE": "1"}):
             self.refused("existing explicit unattended permission policy")
             permissions = Path.home() / ".config/rex/flow-permissions"
             permissions.parent.mkdir(parents=True)
             permissions.write_text("bypass\n")
+            if sys.version_info < (3, 11):
+                self.refused(r"Checking Codex trust for finite attempts requires Python 3\.11\+")
+                return
             self.refused("Cannot verify existing codex trust")
             config = Path(os.environ["CODEX_HOME"]) / "config.toml"
             config.parent.mkdir()
@@ -336,6 +420,10 @@ class IsolatedResumeTest(unittest.TestCase):
         self.assertIn(flow.BYPASS_FLAGS["codex"], argv)
         self.assertEqual(config.read_text(), trust)
         self.assertEqual(permissions.read_text(), "bypass\n")
+        Path(worker["exit_file"]).write_text("1\n")
+        self.tabs.clear()
+        self.cli("resume", "api", "--fresh")
+        self.assertEqual(Path(worker["output"]).with_name("feedback.md").read_bytes(), report.read_bytes())
 
     def test_uncertain_launch_keeps_both_checkouts_and_prevents_a_second_launch(self):
         _, report = self.reviewed("api", "CHANGES")

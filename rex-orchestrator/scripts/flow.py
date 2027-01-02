@@ -1043,7 +1043,7 @@ class Project:
         if not runtime.report_ready(worker):
             raise Error(f"{agent} worker has no successful exit. Check status before review.")
 
-    def checked_review(self, task, sha, data):
+    def checked_review(self, task, sha, data, *, strict_paths=False):
         """Return the verdict and the exact feedback bytes for this handoff."""
         name = task["id"]
         try:
@@ -1052,7 +1052,7 @@ class Project:
             raise Error(f"Missing, negative or stale review: {exc}. Run review {name} "
                         "for a new review.") from None
         self.check_worker(task)
-        if task.get("revision"):
+        if strict_paths or task.get("revision"):
             self.isolated_review_paths(task, r, run)
         if sha != r["sha"]:
             raise Error("Missing, negative or stale review. Review the current commit first.")
@@ -1094,14 +1094,29 @@ class Project:
             raise Error("The previous copy has no matching review.")
         reviewed = dict(task, attempts=attempts[:end])
         worker = worker_context.last_worker(reviewed)
-        archive = self.notes(task) / f"previous-{end + 1}.md"
-        if not worker or worker.get("output") != str(archive):
+        if not worker:
+            raise Error("The reviewed worker handoff is missing.")
+        handoff = self.notes(task) / f"previous-{end + 1}.md"
+        if task.get("revision") and worker.get("cwd") != str(self.work(task)):
+            successor = attempts[end]
+            if (successor.get("decision", {}).get("mode") != "isolated"
+                    or successor.get("cwd") != str(self.work(task))):
+                raise Error("The previous review does not belong to this isolated correction.")
+            validate_id(task["id"])
+            reviewed.pop("revision")
+            reviewed["branch"] = f"rex/{task['id']}"
+            folder = Path(worker.get("cwd") or "").parent.name
+            if folder.startswith("revision-"):
+                reviewed["revision"] = folder.removeprefix("revision-")
+                reviewed["branch"] = f"rex-isolated/{task['id']}/{reviewed['revision']}"
+            handoff = self.notes(reviewed) / "handoff.md"
+        if worker.get("output") != str(handoff):
             raise Error("The reviewed worker handoff is missing.")
         reviewer = reviewed["attempts"][-1]
         reviewed["agent"] = worker.get("agent")
         reviewed["review"] = dict(agent=reviewer.get("agent"), file=reviewer.get("output"),
                                   sha=reviewer.get("review_sha"), handoff_sha256=reviewer.get("handoff_sha256"))
-        return reviewed, archive
+        return reviewed, handoff
 
     def review_feedback(self, task, *, required=False, previous=None):
         current = task.get("review") is not None or task["state"] == "reviewing"
@@ -1110,13 +1125,25 @@ class Project:
                 raise Error("No completed review and no --note. There is nothing to send.")
             return None
         try:
-            archive = None
-            if not current:
-                task, archive = self.previous_review(task)
-            sha, data = self.checked_head(task, require_clean=False, handoff=archive)
-            result, feedback = self.checked_review(task, sha, data)
+            reviewed, handoff = (task, None) if current else self.previous_review(task)
+            historical = self.work(reviewed) != self.work(task)
+            if historical:
+                self.isolated_worktree(self.work(task), f"branch refs/heads/{task['branch']}")
+                if not reviewed.get("revision"):
+                    self.isolated_worker_paths(reviewed, handoff)
+            sha, data = self.checked_head(reviewed, require_clean=historical, handoff=handoff)
+            if historical:
+                if head(self.work(task)) != sha:
+                    raise Error("The isolated checkout moved from the reviewed commit.")
+                copied = self.notes(task) / "previous-handoff.md"
+                unaliased(copied)
+                if read_bytes(copied) != data:
+                    raise Error("The isolated copy of the reviewed handoff is missing or changed.")
+            result, feedback = self.checked_review(reviewed, sha, data, strict_paths=historical)
             if not result:
                 raise Error("The reviewer exit or report could not be verified.")
+            if not current and task.get("revision"):
+                unaliased(previous)
             if not current and (result != "CHANGES" or feedback != read_bytes(previous)):
                 raise Error("The previous copy does not match verified CHANGES.")
             if result == "APPROVED":
