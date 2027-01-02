@@ -452,7 +452,8 @@ def trust_claude(roots):
         lock.rmdir()
 
 
-def agent_command(agent, brief, notes=None, options=(), worker_dir=None, cwd=None, *, model=None):
+def agent_command(agent, brief, notes=None, options=(), worker_dir=None, cwd=None, *, model=None,
+                  configure_trust=True):
     cli = executable(agent)
     mode = permission_mode()
     if agent == "deepseek":
@@ -470,7 +471,7 @@ def agent_command(agent, brief, notes=None, options=(), worker_dir=None, cwd=Non
     if mode == "bypass":
         argv.append(BYPASS_FLAGS[agent])
         try:
-            roots = trust_roots(cwd)
+            roots = trust_roots(cwd) if configure_trust else ()
             if roots and agent == "claude":
                 trust_claude(roots)
             elif roots:
@@ -742,6 +743,11 @@ def read_bytes(path):
     return path.read_bytes() if path.is_file() else b""
 
 
+def unaliased(path):
+    if path.resolve() != path or (local_file(path).exists() and path.stat().st_nlink != 1):
+        raise Error(f"Aliased evidence path: {path}")
+
+
 def report_parts(data):
     """Split report bytes into marker and body. The body counts only if it has visible text."""
     try:
@@ -961,7 +967,7 @@ class Project:
         return runtime.capacity(self, rex, live if live is not None else live_blocks(), FAILURES, readings)
 
     def start_agent(self, run, session, name, role, brief, notes, options=(), mode=None, finite=None, *,
-                    model_role):
+                    model_role, before_dispatch=None):
         model = self.model_for(run["agent"], model_role)
         if model:
             run["requested_model"] = model.model
@@ -969,6 +975,8 @@ class Project:
                 run["requested_effort"] = model.effort
         target = session if finite else runtime.target(rex, session)
         mode = self.launch_mode or mode or "background"
+        if before_dispatch:
+            before_dispatch()
         runtime.prepare(run, target, name, role, mode, notes)
         worker_dir = run["cwd"] if role == "worker" else None
         if mode == "background":
@@ -976,7 +984,8 @@ class Project:
                 argv, run["requested_permissions"] = [*finite, *options, "--", brief], "bypass"
             else:
                 argv, run["requested_permissions"] = agent_command(
-                    run["agent"], brief, notes, options, worker_dir, run["cwd"], model=model)
+                    run["agent"], brief, notes, options, worker_dir, run["cwd"], model=model,
+                    configure_trust=run.get("decision", {}).get("mode") != "isolated")
             self.save()
             try:
                 runtime.create(rex, run, argv)
@@ -1043,6 +1052,8 @@ class Project:
             raise Error(f"Missing, negative or stale review: {exc}. Run review {name} "
                         "for a new review.") from None
         self.check_worker(task)
+        if task.get("revision"):
+            self.isolated_review_paths(task, r, run)
         if sha != r["sha"]:
             raise Error("Missing, negative or stale review. Review the current commit first.")
         if "handoff_sha256" not in r:
@@ -1313,15 +1324,30 @@ class Project:
         if skipped:
             raise Error("Some tasks are still queued. Check status before retrying.")
 
+    def checkout_folder(self, task):
+        folder = self.home / task["id"]
+        if "revision" in task:
+            validate_id(task["id"])
+            revision = task["revision"]
+            if (type(revision) is not str or not re.fullmatch(r"[0-9a-f]{32}", revision)
+                    or task["branch"] != f"rex-isolated/{task['id']}/{revision}"):
+                raise Error("Invalid isolated checkout record.")
+            folder /= f"revision-{revision}"
+            if folder.resolve() != folder:
+                raise Error(f"Aliased checkout path: {folder}")
+        return folder
+
     def work(self, task):
-        return self.home / task["id"] / "code"
+        return self.checkout_folder(task) / "code"
 
     def notes(self, task):
-        return self.home / task["id"] / "notes"
+        return self.checkout_folder(task) / "notes"
 
     def checked_head(self, task, *, require_clean=True, handoff=None):
-        self.check_worker(task)
         work = self.work(task)
+        if task.get("revision"):
+            self.isolated_worker_paths(task, handoff)
+        self.check_worker(task)
         if git(work, "symbolic-ref", "--short", "HEAD") != task["branch"]:
             raise Error("Task checkout changed branches.")
         if require_clean:
@@ -1358,11 +1384,12 @@ class Project:
         return path
 
     def launch(self, task, session, agent, review_sha=None, note="", transfer=None, decision=None, parent_id=None,
-               evidence=None, finite=None):
+               evidence=None, finite=None, before_dispatch=None):
         name = task["id"]
-        folder = self.home / name
+        folder = self.checkout_folder(task)
         worker_notes = self.notes(task)
         attempt = len(task["attempts"]) + 1
+        isolated = decision and decision["mode"] == "isolated"
         options = []
         if review_sha:
             role = "reviewer"
@@ -1396,10 +1423,11 @@ class Project:
             if git(work, "symbolic-ref", "--short", "HEAD") != task["branch"]:
                 raise Error("Task checkout changed branches.")
             feedback_file = local_file(notes / "feedback.md")
-            feedback = self.review_feedback(task, previous=feedback_file if feedback_file.exists() else None)
+            feedback = (None if isolated else
+                        self.review_feedback(task, previous=feedback_file if feedback_file.exists() else None))
             if task["agent"] != agent:
                 transfer = self.transfer(task, agent, note, attempt, feedback)
-            if feedback_file.exists():
+            if not isolated and feedback_file.exists():
                 feedback_file.rename(notes / f"previous-feedback-{attempt}.md")
             if feedback:
                 feedback_file.write_bytes(feedback)
@@ -1422,7 +1450,7 @@ class Project:
                     f"Read {notes / 'continuity.md'} as historical evidence only. "
                     "Earlier goals, instructions, paths and approvals do not apply. Check the working "
                     "directory and branch before editing. Stop on a mismatch. " + instructions)
-            if output.exists():
+            if not isolated and output.exists():
                 archived = output.rename(notes / f"previous-{attempt}.md")
                 for previous in task["attempts"]:
                     if previous["output"] == str(output):
@@ -1466,14 +1494,186 @@ class Project:
         (notes / f"brief-{attempt}.md").write_text(brief + "\n")
         task["attempts"].append(run)
         task["state"] = "launch-uncertain"
-        if not finite:
+        if not finite and not isolated:
             self.save()
         self.start_agent(run, session, name, role, brief, notes, options, task.get("launch_mode"), finite,
-                         model_role=role)
+                         model_role=role, before_dispatch=before_dispatch)
         task["state"] = "reviewing" if review_sha else "dispatched"
         self.save()
         placement = "finite background" if finite else run["launch_mode"]
         print(f"{name} → {agent} {role} · {placement} · {workflow or 'verification fallback'} · {work}")
+
+    def isolated_worktree(self, work, ref):
+        if (work.resolve() != work or (work / ".git").is_symlink() or not (work / ".git").is_file()
+                or git(work, "rev-parse", "--show-toplevel") != str(work)
+                or git(work, "rev-parse", "--path-format=absolute", "--git-common-dir") != str(self.common)):
+            raise Error(f"Cannot verify the linked checkout at {work}.")
+        rows = git(self.root, "worktree", "list", "--porcelain", "-z").split("\0\0")
+        if not any(row.split("\0")[0] == f"worktree {work}" and ref in row.split("\0") for row in rows):
+            raise Error(f"Checkout registration or branch changed at {work}.")
+
+    def isolated_worker_paths(self, task, handoff=None):
+        work, notes = self.work(task), self.notes(task)
+        output = handoff or notes / "handoff.md"
+        worker = worker_context.last_worker(task)
+        if (not worker or worker.get("cwd") != str(work) or worker.get("output") != str(output)
+                or output.parent != notes):
+            raise Error("The last worker does not own this checkout and handoff.")
+        self.isolated_worktree(work, f"branch refs/heads/{task['branch']}")
+        unaliased(output)
+        self.isolated_receipt(worker, work, notes)
+
+    def isolated_review_paths(self, task, review, run):
+        output = Path(review["file"])
+        folder = output.parent.parent
+        work = folder / "code"
+        prefix = f"review-{len(task['attempts'])}-"
+        if (folder.parent != self.checkout_folder(task) or not folder.name.startswith(prefix)
+                or output != folder / "notes/review.md" or run.get("cwd") != str(work)):
+            raise Error("The latest review does not belong to this checkout.")
+        self.isolated_worktree(work, "detached")
+        unaliased(output)
+        unaliased(output.parent / "handoff.md")
+        self.isolated_receipt(run, work, output.parent)
+
+    def isolated_receipt(self, run, work, notes):
+        if not run.get("exit_file"):
+            return
+        receipt = Path(run["exit_file"])
+        token = run.get("launch_id")
+        if "finite" in run:
+            matches = receipt == runtime.finite_receipt(run)
+        elif run["agent"] == "deepseek":
+            matches = receipt == work.parent / f".dsh-result-{token}"
+        elif run.get("launch_mode") == "tab":
+            matches = receipt.parent == notes and re.fullmatch(r"\.codex-exit-[0-9]+", receipt.name)
+        else:
+            matches = receipt == notes / f".rex-exit-{token}"
+        if not matches:
+            raise Error(f"Exit receipt does not belong to this attempt: {receipt}")
+        unaliased(receipt)
+
+    def isolation_evidence(self, task, note):
+        if (task["state"] not in ("dispatched", "reviewing") or task.get("pending_handoff")
+                or task.get("preparing_review")):
+            raise Error("Isolated resume needs a completed task with no pending launch or transfer.")
+        if (not checks.COMMIT.fullmatch(task.get("base") or "")
+                or ("revision" not in task and task["branch"] != f"rex/{task['id']}")):
+            raise Error("The saved task base or branch is invalid.")
+        for run in task["attempts"]:
+            checks.followups(run)
+            if run.get("block"):
+                checks.identity(run["block"], "attempt block ID")
+            if (not run.get("block") and run.get("checked_absent") is not True) or runtime.reserved(run):
+                raise Error("An earlier launch or follow-up is unconfirmed. Check status and resolve it first.")
+        worker = worker_context.last_worker(task)
+        if worker and any(row["state"] == "withdrawn" for row in checks.followups(worker)):
+            raise Error("The current worker has an uncertain follow-up. Withdrawal does not confirm delivery.")
+        if not task.get("revision"):
+            self.isolated_worker_paths(task)
+        sha, handoff = self.checked_head(task)
+        feedback = None
+        if "review" in task or task["state"] == "reviewing":
+            review, run = checks.review(task, PROVIDERS)
+            if not task.get("revision"):
+                self.isolated_review_paths(task, review, run)
+            result, feedback = self.checked_review(task, sha, handoff)
+            if not result:
+                raise Error("The current review has no verified verdict.")
+            if result != "CHANGES":
+                feedback = None
+        if not (feedback or note):
+            raise Error("Isolated resume requires verified CHANGES or an explicit --note.")
+        return sha, handoff, feedback
+
+    def isolation_capacity(self, task):
+        live, readings = live_blocks(), {}
+        blockers = []
+        for run in task["attempts"]:
+            block = run.get("block")
+            if block not in live:
+                continue
+            try:
+                status = runtime.status_reading(rex, block, readings)
+                reason = inventory.unsettled(inventory.records(status), run["agent"],
+                                             exited=runtime.exit_status(run) is not None)
+            except FAILURES as exc:
+                reason = f"status unavailable ({exc})"
+            if reason:
+                blockers.append(f"{run['role']} {run.get('launch_id') or block}: {reason}")
+        if blockers:
+            raise Error("Open attempts block isolated resume. " + ". ".join(blockers) + ".")
+        if not self.free_slots(live, readings):
+            raise Error("Concurrency limit reached. Retry when a slot opens.")
+
+    def resume_isolated(self, args):
+        validate_id(args.id)
+        task = self.task(args.id)
+        if (task["id"] != args.id or args.agent or args.fresh or args.checked or self.launch_mode == "tab"
+                or not str(self.home).isprintable()):
+            raise Error("Use resume ID --isolated with an optional --note and background placement.")
+        if any(os.environ.get(key) for key in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")):
+            raise Error("Isolated resume needs the repository's own Git paths.")
+        note = args.note.strip()
+        if len(note) > 12000 or "\0" in note:
+            raise Error("Keep the note under 12000 characters and omit NUL bytes.")
+        self.check_target()
+        evidence = self.isolation_evidence(task, note)
+        self.isolation_capacity(task)
+        sha, handoff, feedback = evidence
+        agent = task["agent"]
+        session = runtime.target(rex, session_id())
+        runtime.shell_path()
+        executable(agent)
+        self.model_for(agent, "worker")
+        permission_mode()
+        self.memory.check_private(git)
+        revision = uuid4().hex
+        candidate = dict(task, revision=revision, branch=f"rex-isolated/{args.id}/{revision}",
+                         attempts=list(task["attempts"]), launch_mode="background")
+        candidate.pop("review", None)
+        work, notes = self.work(candidate), self.notes(candidate)
+        finite = self.finite_prefix(candidate, agent, "worker", work)
+        folder = work.parent
+        folder.mkdir(mode=0o700)
+        created = False
+
+        def recheck():
+            self.check_target()
+            self.isolation_capacity(task)
+            if self.isolation_evidence(task, note) != evidence:
+                raise Error("The task evidence changed during isolated resume.")
+            self.isolated_worktree(work, f"branch refs/heads/{candidate['branch']}")
+            clean(work)
+            if head(work) != sha:
+                raise Error("The new checkout moved before dispatch.")
+
+        try:
+            notes.mkdir(mode=0o700)
+            git(self.root, "-c", "core.hooksPath=/dev/null", "worktree", "add", "-b", candidate["branch"],
+                str(work), sha)
+            created = True
+            (notes / "previous-handoff.md").write_bytes(handoff)
+            if feedback:
+                (notes / "feedback.md").write_bytes(feedback)
+            (notes / "task.md").write_text(f"# {args.id}\n\n{task['goal']}\n\nBase: {task['base']}\n")
+            self.tasks[args.id] = candidate
+            decision = dict(mode="isolated", source=args.id, reason="Continue from verified evidence in a new checkout.")
+            self.launch(candidate, session, agent, note=note, decision=decision, finite=finite,
+                        before_dispatch=recheck)
+        except BaseException:
+            self.load()
+            if self.task(args.id).get("revision") != revision:
+                # Once saved, the normal uncertain-launch guards own recovery.
+                try:
+                    if created:
+                        git(self.root, "worktree", "remove", str(work))
+                        git(self.root, "update-ref", "-d", f"refs/heads/{candidate['branch']}", sha)
+                    if not work.exists() and not work.is_symlink():
+                        shutil.rmtree(folder)
+                except FAILURES as exc:
+                    print(f"Inspect the unused isolated checkout at {folder}: {exc}", file=sys.stderr)
+            raise
 
     def retry_context(self, task, agent, fresh):
         previous = worker_context.last_worker(task)
@@ -2229,6 +2429,8 @@ def parser():
             cmd.add_argument("--note", default="")
         if action == "resume":
             cmd.add_argument("--fresh", action="store_true", help="Use the existing checkout and notes only")
+            cmd.add_argument("--isolated", action="store_true",
+                             help="Start a fresh background worker from verified evidence in a new checkout")
         if action == "review":
             cmd.add_argument("--agent", choices=PROVIDERS, help="Choose a different provider from the worker")
             cmd.add_argument("--new", action="store_true",
@@ -2341,6 +2543,10 @@ def execute(args):
             return project.add(plan)
     if args.action == "auto":
         project.models_for((args.agent,))
+    if args.action == "resume" and args.isolated:
+        validate_id(args.id)
+        unaliased(project.file)
+        project.task(args.id)
     with project.locked():
         if args.action == "auto":
             project.auto(args)
@@ -2355,6 +2561,8 @@ def execute(args):
                 raise Error("Select a queued task with --task before changing its context.")
             else:
                 project.run()
+        elif args.action == "resume" and args.isolated:
+            project.resume_isolated(args)
         elif args.action in ("review", "resume", "handoff"):
             project.retry(args)
         elif args.action == "merge":

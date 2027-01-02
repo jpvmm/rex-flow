@@ -28,6 +28,11 @@ RULES = (
     ("replacements", "three", "fourth"), ("limit", "`review`", "replacement", "`show id`", "status"),
     ("third round", "reproducer", "rationale", "not approval"), ("resume", "confirmed closed"),
     ("cancel", "never send", "empty"),
+    ("leave completed attempts open", "do not ask", "housekeeping"),
+    ("stop id --confirm launch_id", "explicit user request", "that attempt"),
+    ("rex_flow_finite=1", "trusted", "already authorized", "permissions and trust", "never retry a launch automatically"),
+    ("resume id --isolated", "ready", "verified changes", "quiet", "review count"),
+    ("isolated path when eligible", "unconfirmed", "never resend", "clear a draft"),
     ("economical", "reviewer", "different model and harness", "explicit"),
     ("`doctor`", "flow-models.json", "worker", "reviewer", "coordinator", "council", "effort"),
     ("mismatch", "before", "dispatch"), ("requested_model", "requested_effort", "not proof", "provider name"),
@@ -113,6 +118,15 @@ class InstalledCoordinatorRulesTest(unittest.TestCase):
         for path in ROOT.glob("shortcuts/*/SKILL.md"):
             for name in re.findall(r"\*\*([^*]+)\*\*", path.read_text()):
                 self.assertRegex(skill, rf"(?im)^## {name}\b|\*\*{name}\*\*", f"{path}: {name}")
+
+    def test_installed_resume_shortcut_preserves_completed_attempts_and_unconfirmed_sends(self):
+        self.run_flow(self.bundle / "rex-orchestrator/scripts/flow.py", "setup")
+        for provider in (".agents", ".claude"):
+            shortcut = (self.home / provider / "skills/rex-resume/SKILL.md").read_text().lower()
+            self.assertIn("prefer `resume id --isolated`", shortcut)
+            self.assertIn("leave completed terminals open", shortcut)
+            self.assertIn("explicitly requests stopping that attempt", shortcut)
+            self.assertIn("never retry an uncertain send, even after `--cancel`", shortcut)
 
 
 if __name__ == "__main__":
